@@ -33,5 +33,5 @@ public sealed class DatabaseOptions
     /// How long startup waits for the database before giving up, so a cold container does
     /// not crash-loop while SQL Server is still booting.
     /// </summary>
-    public int StartupConnectTimeoutSeconds { get; set; } = 0;
+    public int StartupConnectTimeoutSeconds { get; set; }
 }

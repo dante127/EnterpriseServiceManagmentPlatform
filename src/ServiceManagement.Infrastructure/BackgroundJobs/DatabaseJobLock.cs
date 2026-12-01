@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using ServiceManagement.Infrastructure.Persistence;
 
 namespace ServiceManagement.Infrastructure.BackgroundJobs;

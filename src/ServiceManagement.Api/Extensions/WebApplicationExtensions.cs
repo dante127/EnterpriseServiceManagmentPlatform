@@ -48,6 +48,11 @@ public static class WebApplicationExtensions
         }
 
         app.UseCors(ServiceCollectionExtensions.CorsPolicyName);
+
+        // Must run before the limiter: the credential partition key is read from the
+        // request body, and that read has to happen asynchronously.
+        app.UseMiddleware<RequestAccountCaptureMiddleware>();
+
         app.UseRateLimiter();
 
         app.UseAuthentication();

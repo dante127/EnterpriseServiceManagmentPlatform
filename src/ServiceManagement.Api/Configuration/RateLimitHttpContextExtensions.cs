@@ -4,45 +4,44 @@ using Microsoft.AspNetCore.Http;
 namespace ServiceManagement.Api.Configuration;
 
 /// <summary>
-/// Extracts the account a credential request targets, so the rate limiter can partition
-/// on it. Bodies are buffered and rewound, so model binding downstream still works; a
-/// body that is absent, not JSON or larger than <see cref="MaxBodyBytes"/> simply yields
-/// no account and the request falls back to the address-only partition.
+/// Supplies the account a credential request targets, so the rate limiter can partition on
+/// it rather than on the client address alone.
+///
+/// The body is read once, asynchronously, by
+/// <see cref="RequestAccountCaptureMiddleware"/> and stashed in <c>HttpContext.Items</c>.
+/// A rate limiter's partition key comes from a synchronous callback, and reading the
+/// request stream from there is synchronous IO - which Kestrel rejects outright. Parsing an
+/// already-read buffer is pure computation, so it is safe to do inside the callback.
 /// </summary>
 public static class RateLimitHttpContextExtensions
 {
-    /// <summary>
-    /// Upper bound on what is inspected. Login and refresh payloads are tiny; anything
-    /// larger is not a credential request and must not be read into memory here.
-    /// </summary>
-    private const int MaxBodyBytes = 8 * 1024;
+    /// <summary>Where the captured account is stored between middleware and limiter.</summary>
+    public const string ItemsKey = "RateLimit.TargetAccount";
 
     /// <summary>The e-mail a login targets, or the refresh token a rotation targets.</summary>
     public static string? GetTargetAccount(this HttpContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
 
-        if (context.Request.ContentLength is null or 0 or > MaxBodyBytes)
-        {
-            return null;
-        }
+        return context.Items.TryGetValue(ItemsKey, out var value) ? value as string : null;
+    }
 
-        if (context.Request.ContentType is null ||
-            !context.Request.ContentType.Contains("json", StringComparison.OrdinalIgnoreCase))
+    /// <summary>
+    /// Extracts the e-mail or refresh token from a JSON body, or null when it is absent,
+    /// not JSON, or not one of those two shapes.
+    /// </summary>
+    internal static string? ReadTargetAccount(ReadOnlySpan<byte> body)
+    {
+        if (body.IsEmpty)
         {
             return null;
         }
 
         try
         {
-            context.Request.EnableBuffering(MaxBodyBytes);
+            var reader = new Utf8JsonReader(body);
 
-            context.Request.Body.Position = 0;
-
-            using var document = JsonDocument.Parse(context.Request.Body);
-
-            // Rewind so the MVC input formatter sees the body from the start.
-            context.Request.Body.Position = 0;
+            using var document = JsonDocument.ParseValue(ref reader);
 
             var root = document.RootElement;
 
@@ -53,15 +52,17 @@ public static class RateLimitHttpContextExtensions
 
             foreach (var propertyName in (string[])["email", "refreshToken"])
             {
-                if (root.TryGetProperty(propertyName, out var value) &&
-                    value.ValueKind == JsonValueKind.String)
+                if (!root.TryGetProperty(propertyName, out var value) ||
+                    value.ValueKind != JsonValueKind.String)
                 {
-                    var text = value.GetString();
+                    continue;
+                }
 
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        return text;
-                    }
+                var text = value.GetString();
+
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    return text;
                 }
             }
 

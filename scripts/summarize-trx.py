@@ -9,6 +9,10 @@ check gives a reviewer a link and nothing else.
 Annotations are attached to the check run instead, so a failure states which test failed
 and why, right on the pull request.
 
+It also explains the *absence* of a report: a run that dies before writing a TRX leaves no
+evidence at all, so the captured console log is echoed instead. That is what turned "the
+unit tests fail in one second" into "the test logger name is invalid".
+
 Usage:
     python3 scripts/summarize-trx.py artifacts/unit-tests artifacts/api-tests
 
@@ -25,30 +29,29 @@ from pathlib import Path
 TRX_NS = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
 FAILED_OUTCOMES = {"Failed", "Error", "Timeout"}
 
+# How much of an assertion message or console log to put into one annotation. GitHub caps
+# the size, and the useful part is always at the start.
+MAX_MESSAGE = 900
+MAX_CONSOLE_TAIL = 1800
+
 
 def escape(text: str) -> str:
     """Escape the characters GitHub uses to delimit workflow commands."""
-    return (
-        text.replace("%", "%25")
-        .replace("\r", "")
-        .replace("\n", "%0A")
-    )
+    return text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
 
 
 def annotations_from(trx_path: Path) -> list[str]:
     """Return one ``::error`` line per failing test in the report."""
-    lines: list[str] = []
-
     try:
         tree = ET.parse(trx_path)
     except (ET.ParseError, OSError) as error:
         # A corrupt or truncated report is worth reporting, not worth crashing over.
         return [f"::warning title=Unreadable TRX::{escape(f'{trx_path}: {error}')}"]
 
-    for result in tree.getroot().iter(f"{TRX_NS}UnitTestResult"):
-        outcome = result.get("outcome", "")
+    lines: list[str] = []
 
-        if outcome not in FAILED_OUTCOMES:
+    for result in tree.getroot().iter(f"{TRX_NS}UnitTestResult"):
+        if result.get("outcome", "") not in FAILED_OUTCOMES:
             continue
 
         name = result.get("testName", "<unknown test>")
@@ -60,59 +63,62 @@ def annotations_from(trx_path: Path) -> list[str]:
                 break
 
         # Stack traces drown the actual assertion; the first line is the signal.
-        message = message.split(" at ")[0][:900]
+        message = message.split(" at ")[0][:MAX_MESSAGE]
 
         lines.append(f"::error title={escape(name)}::{escape(message)}")
 
     return lines
 
 
+def emit_console_tail(log_path: Path) -> None:
+    """Annotate the tail of a captured console log, which explains a silent failure."""
+    try:
+        raw = log_path.read_text(errors="replace")
+    except OSError as error:
+        print(f"::warning title=Unreadable log::{escape(f'{log_path}: {error}')}")
+        return
+
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+
+    if not lines:
+        return
+
+    tail = " / ".join(lines[-15:])[:MAX_CONSOLE_TAIL]
+    print(f"::error title=Output of {log_path}::{escape(tail)}")
+
+
+def describe_missing_reports(directories: list[str]) -> None:
+    """Explain why there was nothing to summarize, per directory."""
+    for directory in directories:
+        root = Path(directory)
+
+        if not root.exists():
+            print(f"::error title=Missing results::{directory} does not exist.")
+            continue
+
+        found = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+
+        print(
+            f"::warning title=No TRX in {directory}::"
+            f"{len(found)} file(s): {', '.join(found[:20]) or '(none)'}"
+        )
+
+        for log_path in sorted(root.rglob("*.log")):
+            emit_console_tail(log_path)
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) < 2:
+    directories = argv[1:]
+
+    if not directories:
         print("usage: summarize-trx.py <results-directory> [more directories...]", file=sys.stderr)
         return 2
 
-    trx_files = sorted(
-        path
-        for directory in argv[1:]
-        for path in Path(directory).rglob("*.trx")
-    )
+    trx_files = sorted(path for directory in directories for path in Path(directory).rglob("*.trx"))
 
     if not trx_files:
-        # Say what *is* there: "no reports" alone leaves the reader unable to tell an
-        # empty directory from a missing one, or from a test run that never started.
-        for directory in argv[1:]:
-            root = Path(directory)
-
-            if not root.exists():
-                print(f"::error title=Missing results::{directory} does not exist.")
-                continue
-
-            found = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
-            print(
-                f"::warning title=No TRX in {directory}::"
-                f"{len(found)} file(s): {', '.join(found[:20]) or '(none)'}"
-            )
-
-            # A run that produced no TRX at all usually died before executing a test. Its
-            # console output is the only explanation available, and the job log is not
-            # always reachable, so echo the tail into the annotation.
-            emit_console_tail(root)
-
+        describe_missing_reports(directories)
         return 0
-
-
-def emit_console_tail(directory: Path) -> None:
-    """Annotate the tail of any captured console log, which explains a silent failure."""
-    for log_path in sorted(directory.rglob("*.log")):
-        try:
-            lines = [line.rstrip() for line in log_path.read_text(errors="replace").splitlines() if line.strip()]
-        except OSError as error:
-            print(f"::warning title=Unreadable log::{escape(f'{log_path}: {error}')}")
-            continue
-
-        tail = " / ".join(line.strip() for line in lines[-15:])[:1800]
-        print(f"::error title=Output of {log_path}::{escape(tail)}")
 
     total = 0
 
@@ -128,6 +134,15 @@ def emit_console_tail(directory: Path) -> None:
             print(line)
 
         total += len(lines)
+
+        # A report exists but no test passed as "failed", which means the failure was the
+        # run itself (a crash, a bad filter). The console log says what happened.
+        for log_path in sorted(trx_path.parent.rglob("*.log")):
+            emit_console_tail(log_path)
+
+    if total == 0:
+        print(f"::warning title=No failing tests::{len(trx_files)} report(s), 0 failures recorded.")
+        return 0
 
     print(f"::notice::{total} failing test(s) across {len(trx_files)} report(s).")
 

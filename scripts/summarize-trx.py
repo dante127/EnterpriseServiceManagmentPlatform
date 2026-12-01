@@ -44,7 +44,6 @@ EXCEPTION_MARKERS = (
     "Exception",
     "Unhandled",
     "fail:",
-    "diagnostic",
 )
 
 

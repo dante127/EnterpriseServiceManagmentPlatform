@@ -5,7 +5,6 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using ServiceManagement.Application;
@@ -133,7 +132,6 @@ public static class DependencyInjection
         services.AddScoped<IJwtTokenService, JwtTokenService>();
         services.AddScoped<ISecurityStampValidator, SecurityStampValidator>();
 
-        var jwtOptions = configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();
         var securityStampOptions =
             configuration.GetSection(SecurityStampOptions.SectionName).Get<SecurityStampOptions>()
             ?? new SecurityStampOptions();
@@ -145,20 +143,23 @@ public static class DependencyInjection
                 options.SaveToken = false;
                 options.RequireHttpsMetadata = true;
 
+                // Parameters are resolved from DI when a token is validated, not here.
+                //
+                // Reading the section eagerly at registration time binds whatever the
+                // configuration said before any test host or late provider had a chance to
+                // contribute - while JwtTokenService reads the same options through IOptions
+                // and therefore sees the final values. The two then disagree, and the
+                // symptom is a signature failure whose message points at the key id.
                 options.TokenValidationParameters = new TokenValidationParameters
                 {
                     ValidateIssuer = true,
-                    ValidIssuer = jwtOptions.Issuer,
                     ValidateAudience = true,
-                    ValidAudience = jwtOptions.Audience,
                     ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = string.IsNullOrWhiteSpace(jwtOptions.SigningKey)
-                        ? null
-                        : new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(jwtOptions.SigningKey)),
                     ValidateLifetime = true,
                     // Tokens are short lived; a small skew keeps clock drift from rejecting valid ones.
                     ClockSkew = TimeSpan.FromSeconds(30)
                 };
+
 
                 // 401/403 responses use the same envelope as every other endpoint.
                 options.Events = new JwtBearerEvents
@@ -188,21 +189,6 @@ public static class DependencyInjection
 
                         var stamp = principal.FindFirstValue(PermissionClaims.SecurityStamp);
 
-                        // TEMPORARY DIAGNOSTIC - remove once the suite is green.
-                        // Lists the claim types actually present, so a name mismatch
-                        // between what is issued and what is read is visible directly.
-                        var authLogger = context.HttpContext.RequestServices
-                            .GetRequiredService<ILoggerFactory>()
-                            .CreateLogger("SecurityStampDiagnostic");
-                        authLogger.LogWarning(
-                            "stamp diagnostic: subject={Subject} stampPresent={StampPresent} stamp={Stamp} "
-                            + "issuedStamps={IssuedStamps} claimTypes={ClaimTypes}",
-                            subject,
-                            stamp is not null,
-                            stamp,
-                            string.Join("|", principal.FindAll(PermissionClaims.SecurityStamp).Select(c => c.Value)),
-                            string.Join(",", principal.Claims.Select(c => c.Type).Distinct()));
-
                         if (!Guid.TryParse(subject, out var userId))
                         {
                             context.Fail("The token does not identify a user.");
@@ -224,20 +210,6 @@ public static class DependencyInjection
                     },
                     OnChallenge = async context =>
                     {
-                        // TEMPORARY DIAGNOSTIC - remove once the suite is green.
-                        // AuthenticateFailure is the reason the challenge was raised; without
-                        // it a 401 is indistinguishable from "no header was sent".
-                        context.HttpContext.RequestServices
-                            .GetRequiredService<ILoggerFactory>()
-                            .CreateLogger("ChallengeDiagnostic")
-                            .LogWarning(
-                                "challenge diagnostic: error={Error} description={Description} "
-                                + "hasHeader={HasHeader} path={Path}",
-                                context.AuthenticateFailure?.GetType().Name ?? "<none>",
-                                context.AuthenticateFailure?.Message ?? context.ErrorDescription,
-                                context.Request.Headers.Authorization.Count > 0,
-                                context.Request.Path.Value);
-
                         context.HandleResponse();
                         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                         context.Response.ContentType = "application/json";
@@ -268,6 +240,23 @@ public static class DependencyInjection
                             context.HttpContext.RequestAborted);
                     }
                 };
+            });
+
+        // Validation parameters are filled in from DI, after every configuration source has
+        // contributed. Doing it here (rather than while the scheme is being registered)
+        // keeps the reader and the writer on the same IOptions snapshot.
+        services
+            .AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .PostConfigure<IOptions<JwtOptions>>((options, jwt) =>
+            {
+                var resolved = jwt.Value;
+
+                options.TokenValidationParameters.ValidIssuer = resolved.Issuer;
+                options.TokenValidationParameters.ValidAudience = resolved.Audience;
+                options.TokenValidationParameters.IssuerSigningKey =
+                    string.IsNullOrWhiteSpace(resolved.SigningKey)
+                        ? null
+                        : new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(resolved.SigningKey));
             });
 
         services.AddAuthorization();

@@ -34,9 +34,9 @@ public class LoginLockoutApiTests : IClassFixture<DatabaseFixture>
 
         await _fixture.ResetAsync();
 
-        await using (var context = _fixture.CreateContext())
+        await using (var seedContext = _fixture.CreateContext())
         {
-            await DatabaseSeeder.SeedAsync(context, new IdentityPasswordHasher(), DatabaseFixture.Clock);
+            await DatabaseSeeder.SeedAsync(seedContext, new IdentityPasswordHasher(), DatabaseFixture.Clock);
         }
 
         using var factory = new ApiFactory
@@ -95,9 +95,9 @@ public class LoginLockoutApiTests : IClassFixture<DatabaseFixture>
 
         await _fixture.ResetAsync();
 
-        await using (var context = _fixture.CreateContext())
+        await using (var seedContext = _fixture.CreateContext())
         {
-            await DatabaseSeeder.SeedAsync(context, new IdentityPasswordHasher(), DatabaseFixture.Clock);
+            await DatabaseSeeder.SeedAsync(seedContext, new IdentityPasswordHasher(), DatabaseFixture.Clock);
         }
 
         using var factory = new ApiFactory

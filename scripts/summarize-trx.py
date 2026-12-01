@@ -44,7 +44,8 @@ EXCEPTION_MARKERS = (
     "Exception",
     "Unhandled",
     "fail:",
-) 
+    "diagnostic",
+)
 
 
 def escape(text: str) -> str:

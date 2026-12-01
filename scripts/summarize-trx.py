@@ -79,7 +79,21 @@ def main(argv: list[str]) -> int:
     )
 
     if not trx_files:
-        print("::notice::No TRX reports found; nothing to summarize.")
+        # Say what *is* there: "no reports" alone leaves the reader unable to tell an
+        # empty directory from a missing one, or from a test run that never started.
+        for directory in argv[1:]:
+            root = Path(directory)
+
+            if not root.exists():
+                print(f"::error title=Missing results::{directory} does not exist.")
+                continue
+
+            found = sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+            print(
+                f"::warning title=No TRX in {directory}::"
+                f"{len(found)} file(s): {', '.join(found[:20]) or '(none)'}"
+            )
+
         return 0
 
     total = 0

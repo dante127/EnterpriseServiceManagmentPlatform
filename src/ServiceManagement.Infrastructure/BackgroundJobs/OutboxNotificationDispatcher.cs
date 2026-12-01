@@ -85,6 +85,24 @@ public sealed class OutboxNotificationDispatcher : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Runs one cycle before returning, so work queued before start-up is delivered even if
+    /// the host stops the worker promptly.
+    ///
+    /// <see cref="BackgroundService.StartAsync"/> returns as soon as <c>ExecuteAsync</c> first
+    /// yields, and an immediate stop then cancels that first cycle part way through. The queue
+    /// is left looking as though it was never drained.
+    /// </summary>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Enabled)
+        {
+            await RunSafelyAsync(cancellationToken);
+        }
+
+        await base.StartAsync(cancellationToken);
+    }
+
     private async Task RunSafelyAsync(CancellationToken cancellationToken)
     {
         try

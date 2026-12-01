@@ -56,7 +56,8 @@ public sealed class MaintenanceWorker : BackgroundService
         // default of an hour means a freshly started service does no housekeeping for an
         // hour. It also made the worker untestable without waiting for a timer tick, and
         // the maintenance tests assert on a single start/stop cycle.
-        await RunAsync(stoppingToken);
+        // The first cycle is awaited by StartAsync (overridden below), so it has already
+        // completed by the time this method runs.
 
         using var timer = new PeriodicTimer(interval);
 
@@ -91,6 +92,34 @@ public sealed class MaintenanceWorker : BackgroundService
                 _logger.LogError(exception, "Maintenance cycle failed and will be retried on the next tick.");
             }
         }
+    }
+
+    /// <summary>
+    /// Runs one cycle before returning, so a fresh host purges once at boot instead of
+    /// waiting a full interval, and a host that starts and stops promptly still does the work.
+    /// <see cref="BackgroundService.StartAsync"/> otherwise returns as soon as
+    /// <c>ExecuteAsync</c> yields, cancelling the first cycle mid-flight.
+    /// </summary>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Enabled)
+        {
+            try
+            {
+                await RunAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                // A failing first cycle must not stop the host from starting; the timer retries.
+                _logger.LogError(exception, "Maintenance cycle failed and will be retried on the next tick.");
+            }
+        }
+
+        await base.StartAsync(cancellationToken);
     }
 
     private async Task RunAsync(CancellationToken cancellationToken)

@@ -34,41 +34,51 @@ FAILED_OUTCOMES = {"Failed", "Error", "Timeout"}
 MAX_MESSAGE = 900
 MAX_CONSOLE_TAIL = 1800
 
+# How many stack frames to keep. The innermost says what threw, the outer ones say who
+# called it - and for a helper like the seeder, the caller is the whole diagnosis.
+MAX_FRAMES = 6
+
 
 def escape(text: str) -> str:
     """Escape the characters GitHub uses to delimit workflow commands."""
     return text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
 
 
-def first_application_frame(trace: str) -> str:
-    """Return the first stack frame that is not from a framework, or an empty string.
+def application_frames(trace: str) -> list[str]:
+    """Return the few innermost stack frames that are not from a framework.
 
     A message like "response status code does not indicate success: 500" says a request
-    failed but not where. The innermost frame in this repository is the answer.
+    failed but not where. The innermost frame in this repository says what threw, and the
+    ones just outside it say who called it - which is the part that identifies the bug when
+    the throwing method is a shared helper.
     """
     skip = ("System.", "Microsoft.", "Xunit", "FluentAssertions", "Grpc.", "MediatR")
 
+    frames: list[str] = []
+
     for raw in trace.splitlines():
+        if len(frames) >= MAX_FRAMES:
+            break
+
         frame = raw.strip()
         if not frame.startswith("at "):
             continue
 
-        candidate = frame[3:].strip()
-        name, _, location = candidate.partition(" in ")
+        name, _, location = frame[3:].partition(" in ")
+        name = name.strip()
 
-        if name.strip().startswith(skip):
+        if name.startswith(skip):
             continue
 
         # Keep the file and line: "which call site" is the whole point. The path is long
-        # and the same every run, so only the file name survives.
+        # and the same on every run, so only the file name survives.
         if location:
-            file_and_line = location.strip()
-            short = file_and_line.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-            return f"{name.strip()} ({short})"[:MAX_MESSAGE]
+            short = location.strip().rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            frames.append(f"{name} @ {short}")
+        else:
+            frames.append(name)
 
-        return name.strip()[:MAX_MESSAGE]
-
-    return ""
+    return frames
 
 
 def annotations_from(trx_path: Path) -> list[str]:
@@ -104,9 +114,9 @@ def annotations_from(trx_path: Path) -> list[str]:
         # (System., Microsoft., xunit, FluentAssertions) are noise we skip over.
         message = message.split(" at ")[0][:MAX_MESSAGE]
 
-        frame = first_application_frame(trace)
-        if frame:
-            message = f"{message} [at {frame}]"[:MAX_MESSAGE]
+        frames = application_frames(trace)
+        if frames:
+            message = f"{message} [{' <- '.join(frames)}]"[:MAX_MESSAGE]
 
         lines.append(f"::error title={escape(name)}::{escape(message)}")
 

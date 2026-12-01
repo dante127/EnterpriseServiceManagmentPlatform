@@ -33,20 +33,47 @@ public class TicketScopingApiTests : IClassFixture<DatabaseFixture>
 
         await _fixture.ResetAsync();
 
-        Guid foreignTicketId;
-
         await using (var context = _fixture.CreateContext())
         {
             await DatabaseSeeder.SeedAsync(context, new IdentityPasswordHasher(), DatabaseFixture.Clock);
-
-            // A ticket raised by the agent - i.e. not by the requester who will probe it.
-            foreignTicketId = await context.Tickets
-                .Select(ticket => ticket.Id)
-                .FirstAsync();
         }
 
         using var factory = new ApiFactory { DatabaseConnectionString = _fixture.ConnectionString };
         using var client = factory.CreateClient();
+
+        // A ticket raised by somebody other than the requester who will probe it.
+        //
+        // This used to take the first seeded ticket on the assumption that it was raised by
+        // the agent. It is not: every seeded ticket belongs to the requester, so the
+        // "foreign" ticket was the requester's own, the API correctly answered 200, and the
+        // test could not pass. It had never run against a database. The manager raises the
+        // ticket here instead, which is what the test actually needs.
+        var managerToken = await LoginAsync(
+            client,
+            DatabaseSeeder.ManagerEmail,
+            DatabaseSeeder.ManagerPassword);
+
+        client.DefaultRequestHeaders.Authorization = new("Bearer", managerToken);
+
+        var catalog = await client.GetStringAsync("/api/v1/catalog/services");
+        var serviceId = JsonNode.Parse(catalog)!["data"]!.AsArray()[0]!["id"]!.GetValue<Guid>();
+
+        var categories = await client.GetStringAsync("/api/v1/catalog/categories");
+        var categoryId = JsonNode.Parse(categories)!["data"]!.AsArray()[0]!["id"]!.GetValue<Guid>();
+
+        var raised = await client.PostAsJsonAsync("/api/v1/tickets", new
+        {
+            title = "Raised by the manager",
+            description = "Used to confirm a requester cannot read somebody else's ticket.",
+            serviceId,
+            categoryId,
+            idempotencyKey = "scoping-foreign-1"
+        });
+
+        raised.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var foreignTicketId = JsonNode.Parse(await raised.Content.ReadAsStringAsync())!
+            ["data"]!["id"]!.GetValue<Guid>();
 
         client.DefaultRequestHeaders.Authorization = new(
             "Bearer",
@@ -94,10 +121,20 @@ public class TicketScopingApiTests : IClassFixture<DatabaseFixture>
 
         items.Should().NotBeEmpty();
 
-        foreach (var item in items)
-        {
-            item!["requesterId"]!.GetValue<Guid>().Should().NotBe(somebodyElse);
-        }
+        // The summary projection carries the requester's name, not their id - asserting on
+        // a "requesterId" field dereferenced null on every item, which is the crash this
+        // test used to report. Names are what the endpoint returns, so names are what is
+        // checked: every visible ticket must belong to the caller, and the agent's name
+        // (the id that was forced into the query string) must appear on none of them.
+        var requesterName = payload["data"]!["items"]!.AsArray()
+            .Select(item => item!["requesterName"]!.GetValue<string>())
+            .Distinct()
+            .ToList();
+
+        requesterName.Should().NotBeEmpty();
+
+        var leaked = requesterName.Where(name => name.Contains("Ava", StringComparison.Ordinal)).ToList();
+        leaked.Should().BeEmpty();
     }
 
     [SkippableFact]

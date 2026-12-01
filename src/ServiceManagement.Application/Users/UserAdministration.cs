@@ -154,6 +154,9 @@ public sealed class AssignUserRolesCommandHandler : IRequestHandler<AssignUserRo
             .Select(userRole => userRole.Role.Name)
             .ToListAsync(cancellationToken);
 
+        // Which grants already existed decides which ones are new below.
+        var existingRoleIds = user.UserRoles.Select(userRole => userRole.RoleId).ToHashSet();
+
         foreach (var existing in user.UserRoles.ToList())
         {
             user.RemoveRole(existing.RoleId);
@@ -163,6 +166,14 @@ public sealed class AssignUserRolesCommandHandler : IRequestHandler<AssignUserRo
         {
             user.AddRole(role.Id);
         }
+
+        // Added explicitly: the user is already tracked, so a grant that exists only in its
+        // backing collection is picked up by DetectChanges, and a detected entity with a
+        // populated key is assumed to be an existing row whatever its real state. These get
+        // their key in the constructor, so the result was an UPDATE for a row that had never
+        // been inserted; it matched nothing and failed as a concurrency error.
+        _dbContext.UserRoles.AddRange(
+            user.UserRoles.Where(userRole => !existingRoleIds.Contains(userRole.RoleId)));
 
         await _dbContext.SaveChangesAsync(cancellationToken);
 

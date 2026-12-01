@@ -229,57 +229,19 @@ public static class DatabaseSeeder
             .FirstAsync(candidate => candidate.OrganizationId == organization.Id, cancellationToken);
 
         team.SetManager(manager.Id);
-        team.AddMember(manager.Id, isManager: true);
-        team.AddMember(agent.Id);
 
-        await SaveAssignmentsAsync(context, cancellationToken);
-    }
+        // The memberships must be added to the context explicitly.
+        //
+        // Team is already tracked (it was saved above), so a member appended to its backing
+        // collection is discovered by DetectChanges rather than by an Add call. Detected
+        // entities whose key is already populated are assumed to be *existing* rows - and
+        // BaseEntity always populates Id - so EF issued an UPDATE for a row that had never
+        // been inserted. It matched nothing, and the failure surfaced as
+        // "expected to affect 1 row(s), but actually affected 0" far from this line.
+        // Adding the root graph works without this because Add marks the whole graph Added.
+        context.TeamMembers.AddRange(team.AddMember(manager.Id, isManager: true), team.AddMember(agent.Id));
 
-    /// <summary>
-    /// Commits the team assignment, naming the entities when EF refuses.
-    ///
-    /// A concurrency failure here is reported by EF as "expected to affect 1 row(s), but
-    /// actually affected 0", which says nothing about *which* row vanished. The failing
-    /// UPDATE is on Teams - the team members are inserts, and nothing else in this method
-    /// is modified - so the exception is re-thrown with that stated, plus what the database
-    /// actually holds. This is a development bootstrap path, and an opaque failure in it
-    /// costs far more in diagnosis than this check does at run time.
-    /// </summary>
-    private static async Task SaveAssignmentsAsync(
-        ApplicationDbContext context,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await context.SaveChangesAsync(cancellationToken);
-        }
-        catch (DbUpdateConcurrencyException exception)
-        {
-            var attempted = string.Join(
-                ", ",
-                exception.Entries.Select(entry =>
-                    $"{entry.Metadata.ClrType.Name}[{entry.State}] target={TryDescribeKey(entry)}"));
-
-            var teams = await context.Teams
-                .AsNoTracking()
-                .Select(candidate => new { candidate.Id, candidate.OrganizationId, candidate.ManagerId })
-                .ToListAsync(cancellationToken);
-
-            throw new InvalidOperationException(
-                "Seeding could not commit the team assignment. Attempted: "
-                + $"[{attempted}]. Teams currently in the database: [{string.Join(", ", teams)}]. "
-                + "A zero-row UPDATE means the row EF loaded no longer matched at write time.",
-                exception);
-        }
-    }
-
-    private static string TryDescribeKey(Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry)
-    {
-        var values = entry.Metadata.FindPrimaryKey()?.Properties
-            .Select(property => $"{property.Name}={entry.Property(property.Name).CurrentValue}")
-            .ToArray();
-
-        return values is null ? "<no key>" : string.Join(";", values);
+        await context.SaveChangesAsync(cancellationToken);
     }
 
     private static async Task SeedSampleTicketsAsync(

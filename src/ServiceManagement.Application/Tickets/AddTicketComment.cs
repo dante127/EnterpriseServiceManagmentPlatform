@@ -66,6 +66,13 @@ public sealed class AddTicketCommentCommandHandler : IRequestHandler<AddTicketCo
         var authorId = _currentUser.RequireUserId();
         var comment = ticket.AddComment(request.Content, authorId, request.IsInternal, _clock.UtcNow);
 
+        // Added explicitly: the ticket is already tracked, so a comment that exists only in
+        // its backing collection is picked up by DetectChanges, and a detected entity with a
+        // populated key is assumed to be an existing row whatever its real state. Comments
+        // get their key in the constructor, so that produced an UPDATE for a row that had
+        // never been inserted; it matched nothing and failed as a concurrency error.
+        _dbContext.TicketComments.Add(comment);
+
         // Internal notes must not leak to the requester.
         var recipients = new List<Guid>();
         if (!request.IsInternal)

@@ -47,11 +47,23 @@ public sealed class AddTeamMemberCommandHandler : IRequestHandler<AddTeamMemberC
             .FirstOrDefaultAsync(candidate => candidate.Id == request.UserId, cancellationToken)
             ?? throw new NotFoundException("User", request.UserId);
 
+        var alreadyAMember = team.Members.Any(candidate => candidate.UserId == user.Id);
+
         var member = team.AddMember(user.Id, request.IsManager);
 
         if (request.IsManager)
         {
             team.SetManager(user.Id);
+        }
+
+        // Added explicitly: the team is already tracked, so a member that exists only in its
+        // backing collection is picked up by DetectChanges, and a detected entity with a
+        // populated key is treated as an existing row regardless of its real state. Because
+        // BaseEntity assigns Id on construction, that produced an UPDATE for a row that had
+        // never been inserted, which matched nothing and failed as a concurrency error.
+        if (!alreadyAMember)
+        {
+            _dbContext.TeamMembers.Add(member);
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);

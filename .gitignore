@@ -69,3 +69,7 @@ desktop.ini
 # ---------------------------------------------------------------------------
 .zcode-task-spec.md
 .openclaw/
+
+# Python bytecode from the CI helper scripts
+__pycache__/
+*.pyc

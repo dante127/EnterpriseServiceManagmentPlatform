@@ -50,6 +50,14 @@ public sealed class MaintenanceWorker : BackgroundService
         var interval = TimeSpan.FromMinutes(Math.Max(5, _options.RefreshTokenCleanupIntervalMinutes));
         _logger.LogInformation("Maintenance worker started. Running every {Interval}.", interval);
 
+        // Run once at start-up, like the SLA monitor and the outbox dispatcher.
+        //
+        // Without this the first purge happens a full interval after boot, which for the
+        // default of an hour means a freshly started service does no housekeeping for an
+        // hour. It also made the worker untestable without waiting for a timer tick, and
+        // the maintenance tests assert on a single start/stop cycle.
+        await RunAsync(stoppingToken);
+
         using var timer = new PeriodicTimer(interval);
 
         while (!stoppingToken.IsCancellationRequested)

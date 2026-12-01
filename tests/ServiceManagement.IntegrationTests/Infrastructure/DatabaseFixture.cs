@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Infrastructure.Persistence;
+using ServiceManagement.Infrastructure.Persistence.Seed;
+using ServiceManagement.Infrastructure.Security;
 using Testcontainers.MsSql;
 
 namespace ServiceManagement.IntegrationTests.Infrastructure;
@@ -140,6 +142,20 @@ public sealed class DatabaseFixture : IAsyncLifetime
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Organizations");
 
         await transaction.CommitAsync();
+
+        // Re-seed immediately, so "reset and test" always starts from the documented baseline.
+        //
+        // Most tests called ResetAsync and then built on the seeded catalog and accounts
+        // without seeding them, which worked only because the old reset left identity data
+        // behind. Once the reset became a true reset those tests found an empty database.
+        // Restoring the baseline here keeps every caller's starting state identical, and
+        // makes the dependency explicit rather than accidental.
+        await using var seedContext = CreateContext();
+
+        await DatabaseSeeder.SeedAsync(
+            seedContext,
+            new IdentityPasswordHasher(),
+            Clock);
     }
 
     public ApplicationDbContext CreateContextWithoutTracking()

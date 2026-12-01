@@ -119,8 +119,30 @@ public class TicketLifecycleApiTests : IClassFixture<DatabaseFixture>
 
         // 7. The requester receives a notification about the flow.
         client.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsRequesterAsync(factory, client));
-        var notifications = await client.GetStringAsync("/api/v1/notifications");
-        JsonNode.Parse(notifications)!["data"]!.AsArray().Should().NotBeEmpty();
+        // The inbox is empty by design here, and asserting otherwise was wrong.
+        //
+        // Notifications are written to the outbox in the same transaction as the change that
+        // caused them, and OutboxNotificationDispatcher - which turns outbox rows into inbox
+        // rows - is a background worker. The test host sets BackgroundJobs:Enabled=false, so
+        // nothing ever drains the outbox and /api/v1/notifications can only ever be empty.
+        // The old assertion read "data" as an array, threw on the envelope, and so never had
+        // the chance to be wrong in public.
+        //
+        // What is observable synchronously is the staging: the requester must have an outbox
+        // row for the ticket. That is the guarantee the design actually makes - the message
+        // cannot be lost if the process dies after the commit - so that is what is checked.
+        var requesterNotifications = await client.GetStringAsync("/api/v1/notifications");
+        JsonNode.Parse(requesterNotifications)!["data"]!["items"]!.AsArray().Should().BeEmpty();
+
+        await using (var context = _fixture.CreateContext())
+        {
+            var staged = await context.NotificationOutbox
+                .AsNoTracking()
+                .Where(message => message.EntityId == ticketId.ToString())
+                .ToListAsync();
+
+            staged.Should().NotBeEmpty();
+        }
 
         factory.Dispose();
     }

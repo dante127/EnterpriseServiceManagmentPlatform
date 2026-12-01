@@ -80,14 +80,57 @@ public class TicketAggregateTests
     }
 
     [Fact]
-    public void Changing_the_priority_clears_the_stale_deadlines_until_a_policy_is_applied()
+    public void Changing_the_priority_keeps_the_deadlines_until_the_policy_is_reapplied()
+    {
+        // Clearing the deadlines here used to strand the ticket: the update handler
+        // only recalculated when a priority was supplied, so a plain detail edit left
+        // the ticket with no deadlines and outside SLA monitoring.
+        var ticket = TicketFactory.CreateWithSla();
+        var originalDueAt = ticket.ResolutionDueAt;
+
+        var changed = ticket.ChangePriority(Guid.CreateVersion7());
+
+        changed.Should().BeTrue();
+        ticket.ResolutionDueAt.Should().Be(originalDueAt);
+    }
+
+    [Fact]
+    public void Changing_the_priority_to_the_same_value_reports_no_change()
     {
         var ticket = TicketFactory.CreateWithSla();
 
-        ticket.ChangePriority(Guid.CreateVersion7());
+        ticket.ChangePriority(ticket.PriorityId).Should().BeFalse();
+    }
 
-        ticket.FirstResponseDueAt.Should().BeNull();
-        ticket.ResolutionDueAt.Should().BeNull();
+    [Fact]
+    public void Updating_details_without_a_priority_change_keeps_the_sla_deadlines()
+    {
+        var ticket = TicketFactory.CreateWithSla(firstResponseMinutes: 30, resolutionMinutes: 240);
+
+        var priorityChanged = ticket.UpdateDetails(
+            "Laptop will not boot (edited)",
+            "The device shows a black screen after the last update.",
+            ticket.CategoryId,
+            ticket.PriorityId);
+
+        priorityChanged.Should().BeFalse();
+        ticket.FirstResponseDueAt.Should().Be(TicketFactory.DefaultReportedAt.AddMinutes(30));
+        ticket.ResolutionDueAt.Should().Be(TicketFactory.DefaultReportedAt.AddMinutes(240));
+    }
+
+    [Fact]
+    public void Reapplying_a_policy_keeps_an_already_breached_ticket_breached()
+    {
+        // Re-applying at ReportedAt used to reset the state to WithinSla.
+        var ticket = TicketFactory.CreateWithSla(firstResponseMinutes: 30, resolutionMinutes: 240);
+        var evaluatedAt = TicketFactory.DefaultReportedAt.AddHours(9);
+
+        ticket.RefreshSlaStatus(evaluatedAt, atRiskThresholdPercent: 20);
+        ticket.SlaStatus.Should().Be(SlaStatus.Breached);
+
+        ticket.ApplySlaPolicy(30, 240, atRiskThresholdPercent: 20, evaluatedAt);
+
+        ticket.SlaStatus.Should().Be(SlaStatus.Breached);
     }
 
     [Fact]

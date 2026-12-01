@@ -44,6 +44,7 @@ public sealed class ChangePasswordCommandHandler : IRequestHandler<ChangePasswor
     private readonly IPasswordHasher _passwordHasher;
     private readonly ICurrentUserService _currentUser;
     private readonly IAuditService _auditService;
+    private readonly ICacheService _cache;
     private readonly IDateTimeProvider _clock;
 
     public ChangePasswordCommandHandler(
@@ -51,12 +52,14 @@ public sealed class ChangePasswordCommandHandler : IRequestHandler<ChangePasswor
         IPasswordHasher passwordHasher,
         ICurrentUserService currentUser,
         IAuditService auditService,
+        ICacheService cache,
         IDateTimeProvider clock)
     {
         _dbContext = dbContext;
         _passwordHasher = passwordHasher;
         _currentUser = currentUser;
         _auditService = auditService;
+        _cache = cache;
         _clock = clock;
     }
 
@@ -74,6 +77,10 @@ public sealed class ChangePasswordCommandHandler : IRequestHandler<ChangePasswor
         }
 
         user.SetPasswordHash(_passwordHasher.Hash(request.NewPassword));
+
+        // The stamp changed, so cached access-token checks must not keep accepting tokens
+        // that were issued with the previous one.
+        await _cache.RemoveAsync(Common.Caching.CacheKeys.SecurityStamp(userId), cancellationToken);
 
         var activeTokens = await _dbContext.RefreshTokens
             .Where(token => token.UserId == userId && token.RevokedAt == null)

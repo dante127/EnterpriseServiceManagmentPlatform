@@ -6,6 +6,7 @@ using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
+using ServiceManagement.Application.Common.Security;
 using ServiceManagement.Domain.Auditing;
 using ServiceManagement.Domain.Notifications;
 using ServiceManagement.Domain.Organizations;
@@ -78,13 +79,9 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
         // Idempotent replay: the same key never produces a second ticket.
         if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
         {
-            var key = request.IdempotencyKey.Trim();
-
-            var existingTicketId = await _dbContext.Tickets
-                .AsNoTracking()
-                .Where(ticket => ticket.IdempotencyKey == key)
-                .Select(ticket => (Guid?)ticket.Id)
-                .FirstOrDefaultAsync(cancellationToken);
+            var existingTicketId = await FindTicketIdByIdempotencyKeyAsync(
+                request.IdempotencyKey,
+                cancellationToken);
 
             if (existingTicketId is not null)
             {
@@ -129,7 +126,18 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
             throw new NotFoundException(nameof(ServicePriority), priorityId);
         }
 
-        var requesterId = request.RequesterId ?? _currentUser.RequireUserId();
+        var callerId = _currentUser.RequireUserId();
+
+        // Only agent-facing roles may raise a ticket on somebody else's behalf. Without
+        // this a requester could file (and later read) tickets impersonating a colleague.
+        if (request.RequesterId is not null &&
+            request.RequesterId != callerId &&
+            !TicketAccessPolicy.CanActForOtherRequesters(_currentUser.Permissions))
+        {
+            throw new ForbiddenException("You may only raise tickets for yourself.");
+        }
+
+        var requesterId = request.RequesterId ?? callerId;
 
         if (!await _dbContext.Users.AnyAsync(user => user.Id == requesterId, cancellationToken))
         {
@@ -165,8 +173,8 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
         await ApplySlaPolicyAsync(ticket, service, priorityId.Value, cancellationToken);
 
         _dbContext.Tickets.Add(ticket);
-        await _dbContext.SaveChangesAsync(cancellationToken);
 
+        // Queue the team notifications in the same unit of work as the ticket itself.
         if (ticket.AssignedTeamId is not null)
         {
             var memberIds = await _dbContext.TeamMembers
@@ -185,6 +193,50 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
                     ticket.Id.ToString(),
                     _currentUser.CorrelationId)),
                 cancellationToken);
+        }
+
+        // Captured before the write so the catch filter holds a non-null value.
+        var idempotencyKey = string.IsNullOrWhiteSpace(request.IdempotencyKey)
+            ? null
+            : request.IdempotencyKey.Trim();
+
+        try
+        {
+            await _dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException) when (idempotencyKey is not null)
+        {
+            // The replay lookup above is a read-then-write check: two simultaneous
+            // requests with the same key both miss it and race to insert, and the
+            // filtered unique index rejects the loser. That is not an error - the other
+            // request won, so answer with the ticket it created instead of a 500.
+            var winnerTicketId = await FindTicketIdByIdempotencyKeyAsync(
+                idempotencyKey,
+                cancellationToken);
+
+            if (winnerTicketId is null)
+            {
+                throw;
+            }
+
+            // The failed insert is still tracked as Added, together with the outbox rows
+            // queued for it. Detach both so a later SaveChanges in this request cannot
+            // retry the rejected insert or deliver notifications for a ticket that was
+            // not created by this request.
+            if (_dbContext is DbContext context)
+            {
+                context.Entry(ticket).State = EntityState.Detached;
+
+                foreach (var outboxEntry in context.ChangeTracker
+                    .Entries<NotificationOutboxMessage>()
+                    .Where(entry => entry.State == EntityState.Added)
+                    .ToList())
+                {
+                    outboxEntry.State = EntityState.Detached;
+                }
+            }
+
+            return await LoadDetailAsync(winnerTicketId.Value, cancellationToken);
         }
 
         await _auditService.RecordAsync(
@@ -246,6 +298,23 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
             _slaOptions.FallbackFirstResponseMinutes,
             _slaOptions.FallbackResolutionMinutes,
             _slaOptions.AtRiskThresholdPercent);
+    }
+
+    /// <summary>
+    /// Finds the ticket created for an idempotency key. Used both for the optimistic
+    /// pre-check and for recovery after losing the unique-index race.
+    /// </summary>
+    private Task<Guid?> FindTicketIdByIdempotencyKeyAsync(
+        string idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        var key = idempotencyKey.Trim();
+
+        return _dbContext.Tickets
+            .AsNoTracking()
+            .Where(ticket => ticket.IdempotencyKey == key)
+            .Select(ticket => (Guid?)ticket.Id)
+            .FirstOrDefaultAsync(cancellationToken);
     }
 
     private Task<TicketDetailDto> LoadDetailAsync(Guid ticketId, CancellationToken cancellationToken)

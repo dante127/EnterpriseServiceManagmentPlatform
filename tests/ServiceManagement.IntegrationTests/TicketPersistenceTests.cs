@@ -80,15 +80,29 @@ public class TicketPersistenceTests
 
         await using var context = _fixture.CreateContext();
 
-        var first = await context.Database
-            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
-            .SingleAsync();
+        // Enumerated without SingleAsync: SqlQueryRaw is composable, so SingleAsync wraps
+        // the statement in a derived table, and SQL Server does not allow NEXT VALUE FOR
+        // there. This is the same trap the ticket-number generator fell into.
+        var first = await NextSequenceValueAsync(context);
 
-        var second = await context.Database
-            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
-            .SingleAsync();
+        var second = await NextSequenceValueAsync(context);
 
         second.Should().BeGreaterThan(first);
+    }
+
+    private static async Task<long> NextSequenceValueAsync(ApplicationDbContext context)
+    {
+        var value = 0L;
+
+        await foreach (var row in context.Database
+            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
+            .AsAsyncEnumerable())
+        {
+            value = row;
+            break;
+        }
+
+        return value;
     }
 
     [SkippableFact]
@@ -130,6 +144,49 @@ public class TicketPersistenceTests
         var act = async () => await TestTicket.CreateAsync(_fixture, "TKT-900005", idempotencyKey: "order-42");
 
         await act.Should().ThrowAsync<DbUpdateException>();
+    }
+
+    [SkippableFact]
+    public async Task Editing_details_without_a_priority_change_keeps_the_ticket_inside_sla_monitoring()
+    {
+        Skip.IfNot(_fixture.IsAvailable, _fixture.UnavailableReason);
+        await _fixture.ResetAsync();
+        var scenario = await TestTicket.CreateAsync(_fixture, "TKT-900006");
+
+        await using (var context = _fixture.CreateContext())
+        {
+            var ticket = await context.Tickets.SingleAsync(candidate => candidate.Id == scenario.TicketId);
+
+            // A plain detail edit: the priority is echoed back unchanged, exactly as a UI
+            // client that does not touch the priority field would send it.
+            var priorityChanged = ticket.UpdateDetails(
+                "Laptop will not boot (edited)",
+                ticket.Description,
+                ticket.CategoryId,
+                ticket.PriorityId);
+
+            priorityChanged.Should().BeFalse();
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = _fixture.CreateContext())
+        {
+            var persisted = await context.Tickets.SingleAsync(candidate => candidate.Id == scenario.TicketId);
+
+            // Previously both deadlines were nulled here and never restored, which also
+            // removed the ticket from the SLA monitor's selection (it filters on
+            // ResolutionDueAt != null).
+            persisted.FirstResponseDueAt.Should().NotBeNull();
+            persisted.ResolutionDueAt.Should().NotBeNull();
+
+            var monitored = await context.Tickets
+                .AnyAsync(candidate =>
+                    candidate.Id == scenario.TicketId
+                    && candidate.ResolutionDueAt != null
+                    && candidate.SlaStatus != Domain.Sla.SlaStatus.Completed);
+
+            monitored.Should().BeTrue();
+        }
     }
 
     [SkippableFact]
@@ -200,6 +257,16 @@ public class TicketPersistenceTests
             ticket.SetIdempotencyKey(idempotencyKey);
             ticket.ApplySlaPolicy(30, 240, 20);
             ticket.AssignToUser(agentId, requesterId, "Integration test assignment", reportedAt.AddMinutes(1));
+
+            // A comment is part of the round-trip this fixture claims to exercise, and the
+            // test asserts one survives. Nothing ever added it, so the assertion could not
+            // pass. The graph is added as a whole below, so the comment is inserted with the
+            // ticket rather than updated afterwards.
+            ticket.AddComment(
+                "Logged by the integration fixture.",
+                requesterId,
+                isInternal: false,
+                reportedAt.AddMinutes(2));
 
             context.Tickets.Add(ticket);
             await context.SaveChangesAsync();

@@ -9,6 +9,7 @@ using ServiceManagement.Api.Configuration;
 using ServiceManagement.Api.ErrorHandling;
 using ServiceManagement.Api.HealthChecks;
 using ServiceManagement.Application.Common.Options;
+using ServiceManagement.Application.Common.Security;
 
 namespace ServiceManagement.Api.Extensions;
 
@@ -57,17 +58,23 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
         services.AddScoped<IAuthorizationHandler, PermissionAuthorizationHandler>();
 
+        var rateLimitOptions = configuration
+            .GetSection(RateLimitOptions.SectionName)
+            .Get<RateLimitOptions>() ?? new RateLimitOptions();
+
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 
             options.AddPolicy(RateLimitPolicies.Authentication, context =>
                 RateLimitPartition.GetFixedWindowLimiter(
-                    partitionKey: context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    partitionKey: CredentialThrottleKey.For(
+                        context.Connection.RemoteIpAddress?.ToString(),
+                        context.GetTargetAccount()),
                     factory: _ => new FixedWindowRateLimiterOptions
                     {
-                        Window = TimeSpan.FromMinutes(1),
-                        PermitLimit = 10,
+                        Window = TimeSpan.FromMinutes(Math.Max(1, rateLimitOptions.WindowMinutes)),
+                        PermitLimit = Math.Max(1, rateLimitOptions.PermitsPerWindow),
                         QueueLimit = 0,
                         AutoReplenishment = true
                     }));

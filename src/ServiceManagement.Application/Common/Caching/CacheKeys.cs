@@ -16,4 +16,7 @@ public static class CacheKeys
     public static string UserPermissions(Guid userId) => $"identity:user-permissions:{userId}";
 
     public static string UserRoles(Guid userId) => $"identity:user-roles:{userId}";
+
+    /// <summary>Cached account state used to validate the security stamp of a token.</summary>
+    public static string SecurityStamp(Guid userId) => $"identity:security-stamp:{userId}";
 }

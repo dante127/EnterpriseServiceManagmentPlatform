@@ -229,8 +229,17 @@ public static class DatabaseSeeder
             .FirstAsync(candidate => candidate.OrganizationId == organization.Id, cancellationToken);
 
         team.SetManager(manager.Id);
-        team.AddMember(manager.Id, isManager: true);
-        team.AddMember(agent.Id);
+
+        // The memberships must be added to the context explicitly.
+        //
+        // Team is already tracked (it was saved above), so a member appended to its backing
+        // collection is discovered by DetectChanges rather than by an Add call. Detected
+        // entities whose key is already populated are assumed to be *existing* rows - and
+        // BaseEntity always populates Id - so EF issued an UPDATE for a row that had never
+        // been inserted. It matched nothing, and the failure surfaced as
+        // "expected to affect 1 row(s), but actually affected 0" far from this line.
+        // Adding the root graph works without this because Add marks the whole graph Added.
+        context.TeamMembers.AddRange(team.AddMember(manager.Id, isManager: true), team.AddMember(agent.Id));
 
         await context.SaveChangesAsync(cancellationToken);
     }

@@ -21,6 +21,14 @@ public sealed class JwtTokenService : IJwtTokenService
 {
     private const int MinimumSigningKeyLength = 32;
 
+    /// <summary>
+    /// The placeholder shipped in <c>appsettings.json</c>. It is long enough to satisfy
+    /// a pure length check, so accepting it would let a deployment sign tokens with a key
+    /// that is public in source control.
+    /// </summary>
+    private const string CommittedPlaceholderKey =
+        "__SET_VIA_USER_SECRETS_OR_ENV__MIN_32_CHARACTERS__";
+
     private readonly JwtOptions _options;
 
     public JwtTokenService(IOptions<JwtOptions> options)
@@ -61,7 +69,17 @@ public sealed class JwtTokenService : IJwtTokenService
                 new SymmetricSecurityKey(signingKey),
                 SecurityAlgorithms.HmacSha256));
 
-        return new AccessTokenResult(new JwtSecurityTokenHandler().WriteToken(token), expiresAt);
+        // Outbound claim mapping is disabled deliberately.
+        //
+        // By default the handler rewrites well-known claim types on the way out: "sub"
+        // becomes ".../claims/nameidentifier", and custom names can be mapped too. The
+        // reader in the JwtBearer events looks claims up by the short name it issued, so
+        // once a claim was remapped that lookup returned null and every token was treated
+        // as stale - a 401 on every authenticated request. Writing the claims exactly as
+        // they are named here keeps the token and the reader in agreement.
+        var handler = new JwtSecurityTokenHandler { OutboundClaimTypeMap = new Dictionary<string, string>() };
+
+        return new AccessTokenResult(handler.WriteToken(token), expiresAt);
     }
 
     public string CreateRefreshToken()
@@ -75,14 +93,32 @@ public sealed class JwtTokenService : IJwtTokenService
 
     private byte[] ResolveSigningKey()
     {
-        if (string.IsNullOrWhiteSpace(_options.SigningKey) ||
-            _options.SigningKey.Length < MinimumSigningKeyLength)
+        var signingKey = _options.SigningKey;
+
+        if (string.IsNullOrWhiteSpace(signingKey) ||
+            signingKey.Length < MinimumSigningKeyLength)
         {
             throw new InvalidOperationException(
                 $"Jwt:SigningKey must be configured with at least {MinimumSigningKeyLength} characters. " +
                 "Provide it through environment variables or user secrets - never in source control.");
         }
 
-        return Encoding.UTF8.GetBytes(_options.SigningKey);
+        if (IsPlaceholder(signingKey))
+        {
+            throw new InvalidOperationException(
+                "Jwt:SigningKey still holds the placeholder value committed to appsettings.json. " +
+                "Set a real random key through environment variables or user secrets.");
+        }
+
+        return Encoding.UTF8.GetBytes(signingKey);
     }
+
+    /// <summary>
+    /// Rejects keys that are recognisably not real secrets: the committed placeholder and
+    /// the <c>__NAME__</c> convention used by the example configuration files.
+    /// </summary>
+    public static bool IsPlaceholder(string signingKey)
+        => string.Equals(signingKey.Trim(), CommittedPlaceholderKey, StringComparison.Ordinal)
+            || (signingKey.StartsWith("__", StringComparison.Ordinal)
+                && signingKey.EndsWith("__", StringComparison.Ordinal));
 }

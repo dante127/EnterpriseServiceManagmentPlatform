@@ -55,6 +55,7 @@ hard:
 - [Concurrency and idempotency](#concurrency-and-idempotency)
 - [Testing](#testing)
 - [Docker setup](#docker-setup)
+- [Operational safety](#operational-safety)
 - [API examples](#api-examples)
 - [Development seed data](#development-seed-data)
 - [Observability](#observability)
@@ -220,8 +221,9 @@ cp .env.example .env          # adjust MSSQL_SA_PASSWORD and JWT_SIGNING_KEY
 docker compose up -d
 ```
 
-Then open **http://localhost:8080/swagger**. The API applies migrations and seeds development data on
-startup; SQL Server and Redis are health-gated before the API starts.
+Then open **http://localhost:8080/swagger**. Compose applies the schema through a one-shot `migrate`
+service and the API starts only after that job exits successfully; SQL Server and Redis are health-gated
+too. The API itself does not migrate or seed on startup — see [Operational safety](#operational-safety).
 
 ### Option B — Local SDK
 
@@ -432,21 +434,29 @@ stateDiagram-v2
 
 ## Background jobs
 
-Two `BackgroundService` workers, both disabled with `BackgroundJobs:Enabled=false` (used by tests):
+Three `BackgroundService` workers, all disabled with `BackgroundJobs:Enabled=false` (used by tests):
 
 | Worker | Cadence | Responsibility |
 | --- | --- | --- |
 | `SlaMonitorWorker` | `SlaScanIntervalMinutes` (default 5) | Recompute SLA state for open tickets; raise near-breach/breach notifications (and optionally e-mail). |
-| `MaintenanceWorker` | `RefreshTokenCleanupIntervalMinutes` (default 60) | Purge expired/revoked refresh tokens and old read notifications. |
+| `MaintenanceWorker` | `RefreshTokenCleanupIntervalMinutes` (default 60) | Purge expired/revoked refresh tokens, old read notifications, delivered outbox rows and audit rows past retention. |
+| `OutboxNotificationDispatcher` | `OutboxPollIntervalSeconds` (default 15) | Drain the notification outbox into per-user inbox rows. |
 
 Guarantees:
 
 - **Duplicate-safe across replicas** — each cycle takes a SQL Server application lock
-  (`sp_getapplock`); a second instance skips the tick instead of double-processing.
+  (`sp_getapplock`); a second instance skips the tick instead of double-processing. The lock is
+  owned by the cycle's **transaction**, not its session, so a connection reset or a transient
+  retry cannot silently drop it mid-cycle.
+- **No lost notifications** — producers write an outbox row in the same transaction as the change
+  that caused it, so a crash between "ticket assigned" and "notification stored" cannot lose the
+  notification. Delivery is at-least-once.
 - **Idempotent** — notifications are produced only when a state transition actually happens, so
   re-running a cycle is harmless.
 - **Bounded** — at most 500 of the most urgent tickets are examined per tick.
-- **Retryable** — a failed cycle is logged and simply retried on the next tick; it never kills the host.
+- **Retryable** — a failed cycle rolls back and is logged, then retried on the next tick; it never
+  kills the host, and the cycle runs inside EF's execution strategy so a transient fault retries the
+  whole unit (lock included).
 - **Non-blocking** — HTTP requests never wait for job work.
 
 ---
@@ -536,8 +546,19 @@ ESMP_RUN_INTEGRATION_TESTS=1 dotnet test     # also runs the SQL Server containe
 | `ServiceManagement.ApiTests` | Host boot, Swagger document, 401 on protected endpoints, JSON 404 fallback, correlation id echo, plus the full HTTP ticket lifecycle | smoke tests ✅, lifecycle opt-in |
 
 The suite is designed to be **runnable from a clean environment**: container-backed tests report as
-*skipped*, not failed, when Docker is unavailable — so CI without containers still passes, and CI with
-containers gets the stronger signal.
+*skipped*, not failed, when Docker is unavailable, so a local run without Docker stays green.
+
+**CI does not accept that trade quietly.** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) sets
+`ESMP_RUN_INTEGRATION_TESTS=1` and then *fails the job if every container test skipped* — a run that
+proves nothing cannot report green. The pipeline has five jobs:
+
+| Job | What it gates |
+| --- | --- |
+| Build and unit tests | Restore, build and the unit suite, with coverage uploaded |
+| Database-backed tests | API + integration suites against a real SQL Server via Testcontainers, with the no-silent-skip guard |
+| Migrations match the model | `dotnet ef migrations has-pending-model-changes` — fails when an entity changed without a migration |
+| Migration script | Generates the idempotent SQL and uploads it as an artifact, proving the chain composes |
+| Docker image | Builds the image and asserts the `HEALTHCHECK` still probes `/health/live` |
 
 ---
 
@@ -551,12 +572,32 @@ docker compose logs -f api
 
 | Service | Image | Port | Notes |
 | --- | --- | --- | --- |
-| `api` | built from `docker/Dockerfile` | 8080 | Multi-stage build, non-root user, migrations applied on startup |
+| `migrate` | built from `docker/Dockerfile` | — | One-shot: `--migrate-only`. Applies migrations and seed data, then exits |
+| `api` | built from `docker/Dockerfile` | 8080 | Multi-stage build, non-root user, real `/health/live` Docker healthcheck |
 | `sqlserver` | `mcr.microsoft.com/mssql/server:2022-latest` | 1433 | Health-checked via `sqlcmd`; data in a named volume |
 | `redis` | `redis:7-alpine` | 6379 | AOF persistence; health-checked via `redis-cli ping` |
 
-The API waits for both dependencies to report healthy. Tear down with `docker compose down` and drop the
-data with `docker compose down -v`.
+The API waits for `migrate` to complete successfully and for both dependencies to report healthy. Tear
+down with `docker compose down` and drop the data with `docker compose down -v`.
+
+---
+
+## Operational safety
+
+The behaviours a reviewer should check first, because each replaces a failure mode that used to
+be silent.
+
+| Concern | Behaviour | Why |
+| --- | --- | --- |
+| Schema changes | Never applied by the API on startup (`Database:ApplyMigrationsOnStartup=false`). Compose runs a one-shot `migrate` service (`--migrate-only`), and the API waits for it to exit successfully. | `MigrateAsync` from several replicas contends on schema locks, and a losing instance can serve traffic against an old schema. |
+| Seed data | Only in `Development`, only when `Database:SeedOnStartup=true`, and **refused in `Production`**. | The documented `*#Dev12345!` accounts must not exist in a real environment. |
+| API documentation | `/swagger` is served only with `Swagger:Enabled=true`; off by default in `Production`. | The OpenAPI document enumerates the administrative surface. |
+| Container health | `HEALTHCHECK` calls `/health/live`. | The previous check ran `dotnet --info`, which exits 0 for a hung API, so orchestrators never restarted it. |
+| Background cycles | `sp_getapplock` owned by the cycle's transaction, run through EF's execution strategy. | A session-owned lock could be released by a connection reset while the job kept running. |
+| Notifications | Written to `NotificationOutbox` in the same transaction as the triggering change, drained by a worker. | A crash between the business commit and the notification insert used to lose the notification. |
+
+Trade-offs are documented in [`docs/SECURITY.md` §10](docs/SECURITY.md#10-operational-safety):
+delivery is at-least-once, and a failing message is parked with its `LastError` after 10 attempts.
 
 ---
 
@@ -640,7 +681,9 @@ Swagger UI at `/swagger`.
 
 ## Development seed data
 
-Applied automatically in the `Development` environment when the database is empty.
+Applied in the `Development` environment when the database is empty and `Database:SeedOnStartup` is
+enabled (the Compose `migrate` service does this). Seeding is **refused in `Production`**, so these
+accounts can never be created in a deployed environment.
 
 | Account | Password | Role |
 | --- | --- | --- |
@@ -710,15 +753,28 @@ Stated plainly, because a portfolio project that hides its edges is not credible
 3. **Attachments are not implemented.** The domain anticipates metadata only; there is no blob storage.
 4. **The specification pattern is hand-rolled.** `TicketQuerySpecification` implements the same idea
    (filter intent as an object) without the Ardalis dependency. Swapping in Ardalis is mechanical.
-5. **Background workers do not use a durable scheduler.** `BackgroundService` + SQL Server application
-   locks is genuinely duplicate-safe, but there is no job history UI or dead-letter queue.
-6. **Integration and API lifecycle tests need Docker.** They skip cleanly when it is absent, which means
-   a container-less CI run does not exercise real SQL Server behaviour.
-7. **Rate limiting is in-process.** It is per-instance; a multi-replica deployment should move the
+5. **Audit retention is enabled by default and destroys history.** `Retention:AuditLogDays`
+   defaults to 365, and `0` means keep forever. The purge is floored at 30 days so a mistyped
+   environment variable cannot wipe the trail, and every purge logs a warning with its cutoff
+   and row count — but it *is* deletion, and an organisation with a longer legal retention
+   requirement must raise the value rather than assume the default suits it.
+6. **Background workers do not use a durable scheduler.** `BackgroundService` + SQL Server application
+   locks is genuinely duplicate-safe, but there is no job history UI. A notification that fails
+   `10` times is parked in `NotificationOutbox` with its `LastError` rather than moved to a
+   dedicated dead-letter table.
+7. **Integration and API lifecycle tests need Docker.** They skip cleanly for a local run without a
+   container runtime. CI removes the ambiguity by failing when they all skip, but the check itself only
+   runs on a machine with Docker.
+8. **Rate limiting is in-process.** It is per-instance; a multi-replica deployment should move the
    counters to Redis or the ingress.
-8. **Notifications are poll-based.** Clients poll `GET /api/v1/notifications`; there is no SignalR/WebSocket channel.
-9. **No refresh-token binding to device/user agent.** Rotation and reuse detection are implemented, but
+9. **Notifications are poll-based and at-least-once.** Clients poll `GET /api/v1/notifications`;
+   there is no SignalR/WebSocket channel, and the outbox can deliver a duplicate if a worker dies
+   between committing an inbox row and marking the outbox message processed.
+10. **No refresh-token binding to device/user agent.** Rotation and reuse detection are implemented, but
    tokens are not bound to a specific client fingerprint.
+11. **Ticket visibility is role-shaped, not team-shaped.** Requesters are scoped to their own tickets and
+    agents see the whole organisation; there is no per-team or per-department isolation yet. Account
+    lockout is also a deliberate denial-of-service trade-off: enough failures can lock a known account.
 
 ---
 
@@ -727,16 +783,20 @@ Stated plainly, because a portfolio project that hides its edges is not credible
 Ordered by value rather than effort:
 
 1. **Observability depth** — OpenTelemetry traces and metrics, plus Seq or Loki as a log sink.
-2. **Outbox for notifications** — transactional outbox so notification delivery survives process death.
+2. **Delivered by the outbox already** — notifications now go through a transactional outbox;
+   what remains is a real-time channel on top of it (see item 9).
 3. **Attachment storage** — presigned uploads to blob storage with virus scanning and metadata rows.
 4. **Reporting expansion** — per-team SLA compliance trends, first-response distributions, CSV export.
 5. **Real e-mail provider** — swap `LoggingEmailSender` for an SMTP/API implementation plus templating.
 6. **Durable job orchestration** — Hangfire or Quartz with a job history table and dead-letter handling.
 7. **Distributed rate limiting** — Redis-backed counters for multi-replica deployments.
-8. **Real-time updates** — SignalR hub for ticket and notification push.
-9. **Contract testing** — publish the OpenAPI document and validate clients against it in CI.
-10. **Load profile** — k6 or NBomber scenarios for the ticket search endpoint, with index tuning from
-    real execution plans.
+8. **Distributed cache coalescing** — the stampede gate is per-process; replicas still race each
+   other on a cold key, which needs a distributed lock or ingress-level request coalescing.
+9. **Real-time updates** — SignalR hub for ticket and notification push.
+10. **Contract testing** — publish the OpenAPI document and validate clients against it in CI.
+11. **Load profile** — k6 or NBomber scenarios for the ticket search endpoint. The ticket indexes
+    were retuned on reasoning about the soft-delete filter, not on measured plans: profiling with
+    realistic data is what would confirm or refute the change.
 
 ---
 

@@ -16,10 +16,20 @@ namespace ServiceManagement.UnitTests.Persistence;
 /// </summary>
 public class ModelConfigurationTests
 {
-    private static ApplicationDbContext CreateContext()
+    /// <summary>
+    /// Builds the real model against SQL Server without connecting. Shared with the
+    /// notification-outbox tests, which need the same configuration-only context.
+    /// </summary>
+    internal static ApplicationDbContext CreateContext()
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer("Server=(localdb)\\MSSQLLocalDB;Database=ServiceManagementModelOnly;Trusted_Connection=True;")
+            // LocalDB is Windows-only. Nothing here connects - the model is built offline
+            // and `context.Model` never opens a connection - but a test that reads a DbSet
+            // would try to, and fail on Linux. Use a plain unreachable connection string so
+            // the two platforms behave identically.
+            .UseSqlServer(
+                "Server=127.0.0.1,65535;Database=ServiceManagementModelOnly;"
+                + "User Id=sa;Pwd=ModelOnly1!;TrustServerCertificate=True;Connect Timeout=1")
             .Options;
 
         return new ApplicationDbContext(options);
@@ -33,7 +43,7 @@ public class ModelConfigurationTests
         var model = context.Model;
 
         model.Should().NotBeNull();
-        model.GetEntityTypes().Should().HaveCountGreaterThanOrEqualTo(19);
+        model.GetEntityTypes().Should().HaveCountGreaterThanOrEqualTo(20);
     }
 
     [Fact]
@@ -52,7 +62,7 @@ public class ModelConfigurationTests
             "Organizations", "Departments", "Teams", "TeamMembers",
             "ServiceCategories", "Services", "ServicePriorities", "SlaPolicies",
             "Tickets", "TicketComments", "TicketAssignmentHistory",
-            "Notifications", "AuditLogs"
+            "Notifications", "NotificationOutbox", "AuditLogs"
         ]);
     }
 
@@ -97,6 +107,48 @@ public class ModelConfigurationTests
 
         index.IsUnique.Should().BeTrue();
         index.GetFilter().Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public void Ticket_query_indexes_lead_on_the_soft_delete_column()
+    {
+        // Every ticket query carries a global `!IsDeleted` filter, so an index that leads
+        // on anything else forces a lookup per row just to reject deleted ones. This test
+        // pins the retune so a future index does not quietly undo it.
+        using var context = CreateContext();
+
+        var indexes = context.Model.FindEntityType(typeof(Ticket))!
+            .GetIndexes()
+            .Where(index => index.Properties.Any(property => property.Name == nameof(Ticket.IsDeleted)))
+            .ToList();
+
+        indexes.Should().NotBeEmpty("the live-partition indexes must exist");
+
+        foreach (var index in indexes)
+        {
+            index.Properties[0].Name.Should().Be(
+                nameof(Ticket.IsDeleted),
+                "a live-partition index that does not lead on IsDeleted cannot serve the global filter");
+
+            index.GetFilter().Should().NotBeNullOrWhiteSpace(
+                "the whole point is to index only the live rows");
+        }
+
+        // The bare indexes for the *query* columns must be gone - Status, SlaStatus,
+        // ReportedAt and ResolutionDueAt were single-column and could not serve the
+        // soft-delete filter. RequesterId, AssignedToId and AssignedTeamId are excluded
+        // deliberately: they are foreign keys, EF requires an index leading on each, and
+        // the composite (which leads on IsDeleted) cannot satisfy that requirement.
+        var singleColumn = context.Model.FindEntityType(typeof(Ticket))!
+            .GetIndexes()
+            .Where(index => index.Properties.Count == 1)
+            .Select(index => index.Properties[0].Name)
+            .ToList();
+
+        singleColumn.Should().NotIntersectWith(
+        [
+            nameof(Ticket.Status), nameof(Ticket.SlaStatus), nameof(Ticket.ReportedAt)
+        ]);
     }
 
     [Fact]

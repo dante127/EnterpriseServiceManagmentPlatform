@@ -104,35 +104,58 @@ public class Ticket : SoftDeletableEntity
 
     public IReadOnlyCollection<TicketAssignmentHistory> AssignmentHistory => _assignmentHistory.AsReadOnly();
 
-    public void UpdateDetails(string title, string description, Guid categoryId, Guid priorityId)
+    /// <summary>
+    /// Updates the editable details. Returns <c>true</c> when the priority changed,
+    /// which tells the caller that the SLA targets must be recalculated.
+    /// </summary>
+    public bool UpdateDetails(string title, string description, Guid categoryId, Guid priorityId)
     {
         EnsureNotTerminal();
         Title = Guard.NotBlank(title, nameof(title), 300);
         Description = Guard.NotBlank(description, nameof(description), 8000);
         CategoryId = Guard.NotEmpty(categoryId, nameof(categoryId));
-        ChangePriority(priorityId);
+
+        return ChangePriority(priorityId);
     }
 
-    public void ChangePriority(Guid priorityId)
+    /// <summary>
+    /// Changes the priority and reports whether it actually moved. Existing deadlines
+    /// are left in place on purpose: the caller resolves the applicable policy and
+    /// re-applies it in the same unit of work. Clearing them here used to let a plain
+    /// title/description edit strand the ticket with no deadlines at all - which also
+    /// dropped it out of SLA monitoring, because the monitor only selects tickets that
+    /// have a resolution deadline.
+    /// </summary>
+    public bool ChangePriority(Guid priorityId)
     {
         EnsureNotTerminal();
-        PriorityId = Guard.NotEmpty(priorityId, nameof(priorityId));
 
-        // Deadline and state are derived values: they must be recomputed, not left stale.
-        FirstResponseDueAt = null;
-        ResolutionDueAt = null;
+        var next = Guard.NotEmpty(priorityId, nameof(priorityId));
+
+        if (next == PriorityId)
+        {
+            return false;
+        }
+
+        PriorityId = next;
+        return true;
     }
 
-    /// <summary>Applies an SLA policy (from the database) to this ticket.</summary>
+    /// <summary>
+    /// Applies an SLA policy (from the database) to this ticket. The state is evaluated
+    /// at <paramref name="evaluatedAt"/> so re-applying a policy to a ticket that is
+    /// already at risk or breached does not reset it to <c>WithinSla</c>.
+    /// </summary>
     public void ApplySlaPolicy(
         int firstResponseMinutes,
         int resolutionMinutes,
-        int atRiskThresholdPercent)
+        int atRiskThresholdPercent,
+        DateTimeOffset? evaluatedAt = null)
     {
         var deadlines = SlaCalculator.CalculateDeadlines(ReportedAt, firstResponseMinutes, resolutionMinutes);
         FirstResponseDueAt = deadlines.FirstResponseDueAt;
         ResolutionDueAt = deadlines.ResolutionDueAt;
-        RefreshSlaStatus(ReportedAt, atRiskThresholdPercent);
+        RefreshSlaStatus(evaluatedAt ?? ReportedAt, atRiskThresholdPercent);
     }
 
     public void RefreshSlaStatus(DateTimeOffset now, int atRiskThresholdPercent)

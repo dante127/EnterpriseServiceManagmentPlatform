@@ -2,6 +2,7 @@ using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
@@ -79,6 +80,24 @@ public sealed class RefreshTokenCommandHandler : IRequestHandler<RefreshTokenCom
             }
 
             await _dbContext.SaveChangesAsync(cancellationToken);
+
+            // A revoked token being replayed is the strongest compromise signal the API
+            // has, so it has to reach the audit trail even though the request fails.
+            await _auditService.RecordAsync(
+                new AuditEntry(
+                    AuditActions.TokenReuseDetected,
+                    nameof(RefreshToken),
+                    storedToken.Id.ToString(),
+                    storedToken.UserId,
+                    _currentUser.IpAddress,
+                    _currentUser.CorrelationId,
+                    OldValues: AuditJson.Serialize(new { PresentedTokenId = storedToken.Id }),
+                    NewValues: AuditJson.Serialize(new
+                    {
+                        RevokedTokenCount = activeTokens.Count,
+                        ReasonRevoked = storedToken.ReasonRevoked
+                    })),
+                cancellationToken);
 
             throw new UnauthorizedException("The refresh token is no longer valid. Please sign in again.");
         }

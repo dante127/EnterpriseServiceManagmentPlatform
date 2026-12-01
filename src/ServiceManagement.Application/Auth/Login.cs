@@ -2,6 +2,7 @@ using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
@@ -58,35 +59,57 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
     public async Task<AuthTokenDto> Handle(LoginCommand request, CancellationToken cancellationToken)
     {
         var normalizedEmail = request.Email.Trim().ToLowerInvariant();
+        var now = _clock.UtcNow;
 
         var user = await _dbContext.Users
             .FirstOrDefaultAsync(candidate => candidate.Email == normalizedEmail, cancellationToken);
+
+        // An account inside its lockout window is refused before the password is even
+        // checked. The message and status match a wrong password, so a locked account is
+        // not distinguishable from a nonexistent one (account enumeration).
+        if (user is not null && user.IsLockedOut(now))
+        {
+            await _auditService.RecordAsync(
+                new AuditEntry(
+                    AuditActions.LoginBlocked,
+                    nameof(User),
+                    user.Id.ToString(),
+                    user.Id,
+                    _currentUser.IpAddress,
+                    _currentUser.CorrelationId,
+                    NewValues: AuditJson.Serialize(new { user.LockoutEndsAt })),
+                cancellationToken);
+
+            throw new UnauthorizedException("Invalid e-mail or password.");
+        }
 
         // The same generic message is used for unknown users and bad passwords so
         // the endpoint cannot be used to enumerate accounts.
         if (user is null || !_passwordHasher.Verify(user.PasswordHash, request.Password))
         {
-            await _auditService.RecordAsync(
-                new AuditEntry(
-                    AuditActions.LoginFailed,
-                    nameof(User),
-                    user?.Id.ToString() ?? normalizedEmail,
-                    user?.Id,
-                    _currentUser.IpAddress,
-                    _currentUser.CorrelationId),
-                cancellationToken);
+            await HandleFailedLoginAsync(user, normalizedEmail, now, cancellationToken);
 
             throw new UnauthorizedException("Invalid e-mail or password.");
         }
 
         user.EnsureActive();
 
-        var now = _clock.UtcNow;
+        // A successful sign-in clears an elapsed lockout along with its counter.
+        if (user.LockoutEndsAt is not null || user.FailedLoginCount > 0)
+        {
+            user.ClearLockout();
+        }
+
         var securityProfile = await UserSecurityQueryService.LoadAsync(_dbContext, user.Id, cancellationToken);
 
         var accessToken = _jwtTokenService.CreateAccessToken(user, securityProfile.Roles, securityProfile.Permissions);
         var refreshTokenValue = _jwtTokenService.CreateRefreshToken();
         var refreshTokenExpiresAt = now.AddDays(_authOptions.RefreshTokenDays);
+
+        // Keep the number of live sessions bounded. Auth:MaxRefreshTokensPerUser was
+        // configured but never enforced, so every login (and every rotation) left another
+        // usable token behind and old sessions stayed valid until they expired.
+        await EnforceSessionLimitAsync(user.Id, now, cancellationToken);
 
         _dbContext.RefreshTokens.Add(new RefreshToken(
             user.Id,
@@ -120,5 +143,72 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
                 user.FullName,
                 securityProfile.Roles,
                 securityProfile.Permissions));
+    }
+
+    /// <summary>
+    /// Counts a failed sign-in for a known account and audits it. An unknown e-mail never
+    /// creates state: there is no row to increment, and doing so would be an enumeration
+    /// oracle. The account is locked once <c>Auth:MaxFailedLoginAttempts</c> consecutive
+    /// failures are reached; <c>Auth:LockoutMinutes</c> controls the duration.
+    /// </summary>
+    private async Task HandleFailedLoginAsync(
+        User? user,
+        string normalizedEmail,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        string action = AuditActions.LoginFailed;
+        DateTimeOffset? lockedUntil = null;
+
+        if (user is not null && _authOptions.MaxFailedLoginAttempts > 0)
+        {
+            lockedUntil = user.RegisterFailedLogin(
+                now,
+                _authOptions.MaxFailedLoginAttempts,
+                TimeSpan.FromMinutes(Math.Max(1, _authOptions.LockoutMinutes)));
+
+            if (lockedUntil is not null)
+            {
+                action = AuditActions.AccountLockedOut;
+            }
+        }
+
+        await _auditService.RecordAsync(
+            new AuditEntry(
+                action,
+                nameof(User),
+                user?.Id.ToString() ?? normalizedEmail,
+                user?.Id,
+                _currentUser.IpAddress,
+                _currentUser.CorrelationId,
+                NewValues: lockedUntil is null
+                    ? null
+                    : AuditJson.Serialize(new { LockoutEndsAt = lockedUntil })),
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Revokes the oldest active refresh tokens once the configured per-user cap would be
+    /// exceeded. Nothing is deleted: the rows are kept, revoked, so the session history
+    /// stays auditable and reuse detection still recognises a stale token.
+    /// </summary>
+    private async Task EnforceSessionLimitAsync(
+        Guid userId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var limit = Math.Max(1, _authOptions.MaxRefreshTokensPerUser);
+
+        // One spare slot is left for the token this login is about to add.
+        var surplus = await _dbContext.RefreshTokens
+            .Where(token => token.UserId == userId && token.RevokedAt == null && token.ExpiresAt > now)
+            .OrderByDescending(token => token.CreatedAt)
+            .Skip(limit - 1)
+            .ToListAsync(cancellationToken);
+
+        foreach (var token in surplus)
+        {
+            token.Revoke(now, _currentUser.IpAddress, "SessionLimitExceeded");
+        }
     }
 }

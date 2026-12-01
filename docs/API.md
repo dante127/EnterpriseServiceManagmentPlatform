@@ -181,6 +181,17 @@ non-alphanumeric character.
 | POST | `/tickets/{id}/comments` | `tickets.comment` |
 | DELETE | `/tickets/{id}` | `tickets.delete` |
 
+### Visibility
+
+A caller holding an agent-facing permission (`tickets.assign`, `tickets.update`, `tickets.manage` or
+`reports.read`) sees every ticket. A requester — anyone else with `tickets.read` — sees **only tickets they
+raised**: the scope is applied in SQL to the list, the detail and the history endpoints, and a `requesterId`
+query filter can only narrow it further. Reading a ticket outside that scope answers `404 NotFound` rather
+than `403`, so the existence of other requesters' tickets is not disclosed.
+
+`POST /tickets` accepts `requesterId` only for agent-facing callers; a requester supplying somebody else's
+id gets `403 Forbidden`.
+
 ### Search filters
 
 `ticketNumber`, `title`, `status`, `priorityId`, `categoryId`, `serviceId`, `requesterId`, `assignedToId`,
@@ -224,13 +235,18 @@ curl -G http://localhost:8080/api/v1/tickets \
 
 ### Idempotent creation
 
-Send `idempotencyKey` to make retries safe. A repeat call returns the **existing** ticket (200 semantics
-via the same envelope) rather than creating a second one.
+Send `idempotencyKey` to make retries safe. A repeat call returns the **existing** ticket rather than
+creating a second one, in the same `201` envelope (the body's `message` is still `Ticket created.`; compare
+`data.id` when a client needs to distinguish a replay).
+
+Simultaneous duplicates are safe too: if two requests race past the lookup, the filtered unique index on
+`IdempotencyKey` rejects the loser and the handler answers with the winning ticket instead of failing.
 
 ### Concurrency
 
 Mutations accept `rowVersion` — the value the client last read. A stale value yields 409 and the ticket is
-left untouched.
+left untouched. Any other write rejected by a unique index (duplicate service code, duplicate e-mail, …)
+also yields 409 rather than 500.
 
 ### Internal comments
 

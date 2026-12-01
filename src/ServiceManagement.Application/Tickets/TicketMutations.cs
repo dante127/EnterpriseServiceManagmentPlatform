@@ -1,12 +1,15 @@
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
+using ServiceManagement.Application.Common.Options;
 using ServiceManagement.Domain.Auditing;
 using ServiceManagement.Domain.Notifications;
 using ServiceManagement.Domain.Organizations;
+using ServiceManagement.Domain.ServiceCatalog;
 using ServiceManagement.Domain.Tickets;
 
 namespace ServiceManagement.Application.Tickets;
@@ -36,20 +39,27 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
     private readonly IApplicationDbContext _dbContext;
     private readonly IAuditService _auditService;
     private readonly ICurrentUserService _currentUser;
+    private readonly IDateTimeProvider _clock;
+    private readonly SlaOptions _slaOptions;
 
     public UpdateTicketCommandHandler(
         IApplicationDbContext dbContext,
         IAuditService auditService,
-        ICurrentUserService currentUser)
+        ICurrentUserService currentUser,
+        IDateTimeProvider clock,
+        IOptions<SlaOptions> slaOptions)
     {
         _dbContext = dbContext;
         _auditService = auditService;
         _currentUser = currentUser;
+        _clock = clock;
+        _slaOptions = slaOptions.Value;
     }
 
     public async Task<TicketDetailDto> Handle(UpdateTicketCommand request, CancellationToken cancellationToken)
     {
         var ticket = await _dbContext.Tickets
+            .Include(candidate => candidate.Service)
             .FirstOrDefaultAsync(candidate => candidate.Id == request.TicketId, cancellationToken)
             ?? throw new NotFoundException(nameof(Ticket), request.TicketId);
 
@@ -57,11 +67,15 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
 
         var previous = new { ticket.Title, ticket.Description, ticket.CategoryId, ticket.PriorityId };
 
-        ticket.UpdateDetails(request.Title, request.Description, request.CategoryId, request.PriorityId ?? ticket.PriorityId);
+        var priorityChanged = ticket.UpdateDetails(
+            request.Title,
+            request.Description,
+            request.CategoryId,
+            request.PriorityId ?? ticket.PriorityId);
 
-        if (request.PriorityId is not null && request.PriorityId != previous.PriorityId)
+        if (priorityChanged)
         {
-            await RecalculateSlaAsync(ticket, request.PriorityId.Value, cancellationToken);
+            await RecalculateSlaAsync(ticket, cancellationToken);
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
@@ -81,23 +95,49 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
         return await TicketQueries.LoadDetailAsync(_dbContext, ticket.Id, cancellationToken);
     }
 
-    private async Task RecalculateSlaAsync(Ticket ticket, Guid priorityId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Re-derives the deadlines after a priority change, using the same precedence as
+    /// ticket creation: the service default policy, then an active policy for the new
+    /// priority, then the configured fallback targets. The fallback matters - without it
+    /// a priority without a policy would leave the ticket with no deadlines and it would
+    /// silently stop being monitored.
+    /// </summary>
+    private async Task RecalculateSlaAsync(Ticket ticket, CancellationToken cancellationToken)
     {
-        var policy = await _dbContext.SlaPolicies
+        SlaPolicy? policy = null;
+
+        if (ticket.Service.DefaultSlaPolicyId is not null)
+        {
+            policy = await _dbContext.SlaPolicies
+                .AsNoTracking()
+                .FirstOrDefaultAsync(
+                    candidate => candidate.Id == ticket.Service.DefaultSlaPolicyId && candidate.IsActive,
+                    cancellationToken);
+        }
+
+        policy ??= await _dbContext.SlaPolicies
             .AsNoTracking()
             .FirstOrDefaultAsync(
-                candidate => candidate.PriorityId == priorityId && candidate.IsActive,
+                candidate => candidate.PriorityId == ticket.PriorityId && candidate.IsActive,
                 cancellationToken);
 
-        if (policy is null)
+        var now = _clock.UtcNow;
+
+        if (policy is not null)
         {
+            ticket.ApplySlaPolicy(
+                policy.FirstResponseMinutes,
+                policy.ResolutionMinutes,
+                policy.AtRiskThresholdPercent,
+                now);
             return;
         }
 
         ticket.ApplySlaPolicy(
-            policy.FirstResponseMinutes,
-            policy.ResolutionMinutes,
-            policy.AtRiskThresholdPercent);
+            _slaOptions.FallbackFirstResponseMinutes,
+            _slaOptions.FallbackResolutionMinutes,
+            _slaOptions.AtRiskThresholdPercent,
+            now);
     }
 }
 
@@ -158,6 +198,7 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
 
         var wasAssigned = ticket.AssignedToId is not null || ticket.AssignedTeamId is not null;
         var previousAssigneeId = ticket.AssignedToId;
+        var historyBefore = ticket.AssignmentHistory.Count;
 
         if (request.AssigneeId is not null)
         {
@@ -185,7 +226,14 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
             ticket.AssignToTeam(request.TeamId.Value, changedBy, request.Reason, now);
         }
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
+        // History rows are appended to a backing collection on a ticket that EF is already
+        // tracking. DetectChanges then treats each one as an existing row - it is constructed
+        // with its key populated - and issues an UPDATE that matches nothing, which surfaces
+        // as a concurrency error on the ticket itself. Adding them explicitly states that they
+        // are new. Taken as a slice rather than Last(), because an assignment can record more
+        // than one row.
+        _dbContext.TicketAssignmentHistories.AddRange(
+            ticket.AssignmentHistory.Skip(historyBefore));
 
         var notificationType = wasAssigned
             ? NotificationType.TicketReassigned
@@ -225,6 +273,10 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
                 ticket.Id.ToString(),
                 _currentUser.CorrelationId)),
             cancellationToken);
+
+        // One commit covers the assignment and the queued notifications, so the
+        // notification cannot be lost if the process dies here.
+        await _dbContext.SaveChangesAsync(cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(
@@ -294,8 +346,6 @@ public sealed class ChangeTicketStatusCommandHandler : IRequestHandler<ChangeTic
 
         ticket.ChangeStatus(request.Status, changedBy, _clock.UtcNow);
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
-
         var recipients = new[] { ticket.RequesterId, ticket.AssignedToId ?? Guid.Empty }
             .Where(userId => userId != Guid.Empty && userId != changedBy)
             .Distinct()
@@ -311,6 +361,9 @@ public sealed class ChangeTicketStatusCommandHandler : IRequestHandler<ChangeTic
                 ticket.Id.ToString(),
                 _currentUser.CorrelationId)),
             cancellationToken);
+
+        // The status change and the queued notifications commit together.
+        await _dbContext.SaveChangesAsync(cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(

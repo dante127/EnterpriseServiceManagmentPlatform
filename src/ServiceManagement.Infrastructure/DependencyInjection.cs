@@ -1,3 +1,5 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
@@ -8,6 +10,7 @@ using Microsoft.IdentityModel.Tokens;
 using ServiceManagement.Application;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
+using ServiceManagement.Application.Common.Security;
 using ServiceManagement.Infrastructure.Auditing;
 using ServiceManagement.Infrastructure.BackgroundJobs;
 using ServiceManagement.Infrastructure.Caching;
@@ -53,6 +56,8 @@ public static class DependencyInjection
         services.Configure<SlaOptions>(configuration.GetSection(SlaOptions.SectionName));
         services.Configure<BackgroundJobOptions>(configuration.GetSection(BackgroundJobOptions.SectionName));
         services.Configure<NotificationsOptions>(configuration.GetSection(NotificationsOptions.SectionName));
+        services.Configure<RetentionOptions>(configuration.GetSection(RetentionOptions.SectionName));
+        services.Configure<SecurityStampOptions>(configuration.GetSection(SecurityStampOptions.SectionName));
     }
 
     private static void AddPersistence(this IServiceCollection services, IConfiguration configuration)
@@ -125,8 +130,11 @@ public static class DependencyInjection
         services.AddSingleton<IDateTimeProvider, SystemDateTimeProvider>();
         services.AddSingleton<IPasswordHasher, IdentityPasswordHasher>();
         services.AddScoped<IJwtTokenService, JwtTokenService>();
+        services.AddScoped<ISecurityStampValidator, SecurityStampValidator>();
 
-        var jwtOptions = configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();
+        var securityStampOptions =
+            configuration.GetSection(SecurityStampOptions.SectionName).Get<SecurityStampOptions>()
+            ?? new SecurityStampOptions();
 
         services
             .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -135,24 +143,71 @@ public static class DependencyInjection
                 options.SaveToken = false;
                 options.RequireHttpsMetadata = true;
 
+                // Parameters are resolved from DI when a token is validated, not here.
+                //
+                // Reading the section eagerly at registration time binds whatever the
+                // configuration said before any test host or late provider had a chance to
+                // contribute - while JwtTokenService reads the same options through IOptions
+                // and therefore sees the final values. The two then disagree, and the
+                // symptom is a signature failure whose message points at the key id.
                 options.TokenValidationParameters = new TokenValidationParameters
                 {
                     ValidateIssuer = true,
-                    ValidIssuer = jwtOptions.Issuer,
                     ValidateAudience = true,
-                    ValidAudience = jwtOptions.Audience,
                     ValidateIssuerSigningKey = true,
-                    IssuerSigningKey = string.IsNullOrWhiteSpace(jwtOptions.SigningKey)
-                        ? null
-                        : new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(jwtOptions.SigningKey)),
                     ValidateLifetime = true,
                     // Tokens are short lived; a small skew keeps clock drift from rejecting valid ones.
                     ClockSkew = TimeSpan.FromSeconds(30)
                 };
 
+
                 // 401/403 responses use the same envelope as every other endpoint.
                 options.Events = new JwtBearerEvents
                 {
+                    // A signature-valid token can still be stale: deactivation and password
+                    // change rotate the user's security stamp, so a token issued before the
+                    // rotation must stop working immediately rather than at its expiry.
+                    OnTokenValidated = async context =>
+                    {
+                        if (!securityStampOptions.Enabled)
+                        {
+                            return;
+                        }
+
+                        var principal = context.Principal;
+
+                        if (principal is null)
+                        {
+                            context.Fail("The token does not identify a user.");
+                            return;
+                        }
+
+                        // "sub" is mapped to ClaimTypes.NameIdentifier on the way in, so
+                        // check both names rather than assuming the inbound mapping.
+                        var subject = principal.FindFirstValue(JwtRegisteredClaimNames.Sub)
+                            ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
+
+                        var stamp = principal.FindFirstValue(PermissionClaims.SecurityStamp);
+
+                        if (!Guid.TryParse(subject, out var userId))
+                        {
+                            context.Fail("The token does not identify a user.");
+                            return;
+                        }
+
+                        var validator = context.HttpContext.RequestServices
+                            .GetRequiredService<ISecurityStampValidator>();
+
+                        var stillValid = await validator.IsTokenStillValidAsync(
+                            userId,
+                            stamp,
+                            context.HttpContext.RequestAborted);
+
+                        if (!stillValid)
+                        {
+                            context.Fail("The session has been revoked. Sign in again.");
+                        }
+                    },
                     OnChallenge = async context =>
                     {
                         context.HandleResponse();
@@ -187,12 +242,31 @@ public static class DependencyInjection
                 };
             });
 
+        // Validation parameters are filled in from DI, after every configuration source has
+        // contributed. Doing it here (rather than while the scheme is being registered)
+        // keeps the reader and the writer on the same IOptions snapshot.
+        services
+            .AddOptions<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme)
+            .PostConfigure<IOptions<JwtOptions>>((options, jwt) =>
+            {
+                var resolved = jwt.Value;
+
+                options.TokenValidationParameters.ValidIssuer = resolved.Issuer;
+                options.TokenValidationParameters.ValidAudience = resolved.Audience;
+                options.TokenValidationParameters.IssuerSigningKey =
+                    string.IsNullOrWhiteSpace(resolved.SigningKey)
+                        ? null
+                        : new SymmetricSecurityKey(System.Text.Encoding.UTF8.GetBytes(resolved.SigningKey));
+            });
+
         services.AddAuthorization();
     }
 
     private static void AddMessaging(this IServiceCollection services)
     {
-        services.AddScoped<INotificationService, DatabaseNotificationService>();
+        // Notifications are staged in the outbox and committed with the change that caused
+        // them; OutboxNotificationDispatcher turns them into inbox rows afterwards.
+        services.AddScoped<INotificationService, OutboxNotificationService>();
         services.AddScoped<IEmailSender, LoggingEmailSender>();
         services.AddScoped<IAuditService, AuditService>();
     }
@@ -201,5 +275,6 @@ public static class DependencyInjection
     {
         services.AddHostedService<SlaMonitorWorker>();
         services.AddHostedService<MaintenanceWorker>();
+        services.AddHostedService<OutboxNotificationDispatcher>();
     }
 }

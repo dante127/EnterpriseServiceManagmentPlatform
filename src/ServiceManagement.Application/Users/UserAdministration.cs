@@ -24,17 +24,20 @@ public sealed class SetUserActivationCommandHandler : IRequestHandler<SetUserAct
     private readonly IApplicationDbContext _dbContext;
     private readonly IAuditService _auditService;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICacheService _cache;
     private readonly IDateTimeProvider _clock;
 
     public SetUserActivationCommandHandler(
         IApplicationDbContext dbContext,
         IAuditService auditService,
         ICurrentUserService currentUser,
+        ICacheService cache,
         IDateTimeProvider clock)
     {
         _dbContext = dbContext;
         _auditService = auditService;
         _currentUser = currentUser;
+        _cache = cache;
         _clock = clock;
     }
 
@@ -69,6 +72,10 @@ public sealed class SetUserActivationCommandHandler : IRequestHandler<SetUserAct
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
+
+        // The stamp changed on deactivation (and reactivation must not inherit a stale
+        // "inactive" answer), so the cached token check has to be evicted.
+        await _cache.RemoveAsync(Common.Caching.CacheKeys.SecurityStamp(user.Id), cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(
@@ -147,6 +154,9 @@ public sealed class AssignUserRolesCommandHandler : IRequestHandler<AssignUserRo
             .Select(userRole => userRole.Role.Name)
             .ToListAsync(cancellationToken);
 
+        // Which grants already existed decides which ones are new below.
+        var existingRoleIds = user.UserRoles.Select(userRole => userRole.RoleId).ToHashSet();
+
         foreach (var existing in user.UserRoles.ToList())
         {
             user.RemoveRole(existing.RoleId);
@@ -156,6 +166,14 @@ public sealed class AssignUserRolesCommandHandler : IRequestHandler<AssignUserRo
         {
             user.AddRole(role.Id);
         }
+
+        // Added explicitly: the user is already tracked, so a grant that exists only in its
+        // backing collection is picked up by DetectChanges, and a detected entity with a
+        // populated key is assumed to be an existing row whatever its real state. These get
+        // their key in the constructor, so the result was an UPDATE for a row that had never
+        // been inserted; it matched nothing and failed as a concurrency error.
+        _dbContext.UserRoles.AddRange(
+            user.UserRoles.Where(userRole => !existingRoleIds.Contains(userRole.RoleId)));
 
         await _dbContext.SaveChangesAsync(cancellationToken);
 

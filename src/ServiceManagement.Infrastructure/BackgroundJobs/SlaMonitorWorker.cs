@@ -57,7 +57,8 @@ public sealed class SlaMonitorWorker : BackgroundService
         var interval = TimeSpan.FromMinutes(Math.Max(1, _options.SlaScanIntervalMinutes));
         _logger.LogInformation("SLA monitor started. Scanning every {Interval}.", interval);
 
-        await RunSafelyAsync(stoppingToken);
+        // The first cycle is awaited by StartAsync (overridden below), so it has already
+        // completed by the time this method runs.
 
         using var timer = new PeriodicTimer(interval);
 
@@ -100,6 +101,21 @@ public sealed class SlaMonitorWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Runs one scan before returning. See the same override on the outbox dispatcher:
+    /// StartAsync otherwise returns as soon as ExecuteAsync yields, and an immediate stop
+    /// cancels the first scan part way through.
+    /// </summary>
+    public override async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (_options.Enabled)
+        {
+            await RunSafelyAsync(cancellationToken);
+        }
+
+        await base.StartAsync(cancellationToken);
+    }
+
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
@@ -108,109 +124,120 @@ public sealed class SlaMonitorWorker : BackgroundService
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
         var clock = services.GetRequiredService<IDateTimeProvider>();
         var notificationService = services.GetRequiredService<INotificationService>();
-        var emailSender = services.GetRequiredService<IEmailSender>();
+        // Optional: e-mail is best-effort and gated by configuration, so its absence must
+        // not prevent the monitoring cycle - which is what happened whenever a host ran the
+        // worker without an e-mail sender registered.
+        var emailSender = services.GetService<IEmailSender>();
         var slaOptions = services.GetRequiredService<IOptions<SlaOptions>>().Value;
         var notificationsOptions = services.GetRequiredService<IOptions<NotificationsOptions>>().Value;
 
-        var lockTaken = await DatabaseJobLock.TryAcquireAsync(dbContext, JobName, cancellationToken);
+        // The whole cycle runs while the application lock is held, through EF's execution
+        // strategy, so a transient fault retries the cycle with the lock rather than
+        // running it unprotected.
+        var ran = await DatabaseJobLock.RunExclusivelyAsync(
+            dbContext,
+            JobName,
+            async token =>
+            {
+                var now = clock.UtcNow;
+                var horizon = now.Add(LookAhead);
 
-        if (!lockTaken)
+                var atRiskByPriority = await dbContext.SlaPolicies
+                    .AsNoTracking()
+                    .Where(policy => policy.IsActive)
+                    .GroupBy(policy => policy.PriorityId)
+                    .Select(group => new { PriorityId = group.Key, Percent = group.Min(policy => policy.AtRiskThresholdPercent) })
+                    .ToDictionaryAsync(entry => entry.PriorityId, entry => entry.Percent, token);
+
+                var candidates = await dbContext.Tickets
+                    .Where(ticket =>
+                        !ticket.IsDeleted
+                        && ticket.ResolutionDueAt != null
+                        && ticket.SlaStatus != SlaStatus.Completed
+                        && (ticket.ResolutionDueAt <= horizon
+                            || ticket.FirstResponseDueAt <= horizon
+                            || ticket.ResolvedAt != null))
+                    .OrderBy(ticket => ticket.ResolutionDueAt)
+                    .Take(BatchSize)
+                    .ToListAsync(token);
+
+                if (candidates.Count == 0)
+                {
+                    return;
+                }
+
+                var notifications = new List<NotificationMessage>();
+                var transitions = 0;
+
+                foreach (var ticket in candidates)
+                {
+                    var previousState = ticket.SlaStatus;
+
+                    var atRiskThreshold = atRiskByPriority.TryGetValue(ticket.PriorityId, out var percent)
+                        ? percent
+                        : slaOptions.AtRiskThresholdPercent;
+
+                    ticket.RefreshSlaStatus(now, atRiskThreshold);
+
+                    if (ticket.SlaStatus == previousState)
+                    {
+                        continue;
+                    }
+
+                    transitions++;
+
+                    var recipients = new List<Guid> { ticket.RequesterId };
+
+                    if (ticket.AssignedToId is not null)
+                    {
+                        recipients.Add(ticket.AssignedToId.Value);
+                    }
+
+                    var isBreach = ticket.SlaStatus == SlaStatus.Breached;
+
+                    foreach (var recipient in recipients.Distinct())
+                    {
+                        notifications.Add(new NotificationMessage(
+                            recipient,
+                            isBreach ? NotificationType.SlaBreached : NotificationType.SlaNearBreach,
+                            isBreach ? "SLA breached" : "SLA at risk",
+                            isBreach
+                                ? $"Ticket {ticket.TicketNumber} '{ticket.Title}' has breached its SLA target."
+                                : $"Ticket {ticket.TicketNumber} '{ticket.Title}' is approaching its SLA deadline.",
+                            nameof(Ticket),
+                            ticket.Id.ToString()));
+                    }
+                }
+
+                if (transitions > 0)
+                {
+                    // Queue the alerts first, then commit them with the state transitions in
+                    // one transaction: a crash here can no longer leave the SLA status
+                    // advanced with no notification queued for it.
+                    await notificationService.NotifyManyAsync(notifications, token);
+                    await dbContext.SaveChangesAsync(token);
+                }
+
+                if (transitions > 0
+                    && notificationsOptions.EmailEnabled
+                    && notifications.Count > 0
+                    && emailSender is not null)
+                {
+                    // E-mail is best effort and deliberately after the commit: a mail
+                    // outage must not roll back recorded SLA state.
+                    await SendEmailsAsync(dbContext, emailSender, notifications, token);
+                }
+
+                _logger.LogInformation(
+                    "SLA monitor evaluated {TicketCount} ticket(s) and recorded {TransitionCount} state change(s).",
+                    candidates.Count,
+                    transitions);
+            },
+            cancellationToken);
+
+        if (!ran)
         {
             _logger.LogInformation("Another instance already holds the SLA monitor lock; skipping this tick.");
-            return;
-        }
-
-        try
-        {
-            var now = clock.UtcNow;
-            var horizon = now.Add(LookAhead);
-
-            var atRiskByPriority = await dbContext.SlaPolicies
-                .AsNoTracking()
-                .Where(policy => policy.IsActive)
-                .GroupBy(policy => policy.PriorityId)
-                .Select(group => new { PriorityId = group.Key, Percent = group.Min(policy => policy.AtRiskThresholdPercent) })
-                .ToDictionaryAsync(entry => entry.PriorityId, entry => entry.Percent, cancellationToken);
-
-            var candidates = await dbContext.Tickets
-                .Where(ticket =>
-                    !ticket.IsDeleted
-                    && ticket.ResolutionDueAt != null
-                    && ticket.SlaStatus != SlaStatus.Completed
-                    && (ticket.ResolutionDueAt <= horizon
-                        || ticket.FirstResponseDueAt <= horizon
-                        || ticket.ResolvedAt != null))
-                .OrderBy(ticket => ticket.ResolutionDueAt)
-                .Take(BatchSize)
-                .ToListAsync(cancellationToken);
-
-            if (candidates.Count == 0)
-            {
-                return;
-            }
-
-            var notifications = new List<NotificationMessage>();
-            var transitions = 0;
-
-            foreach (var ticket in candidates)
-            {
-                var previousState = ticket.SlaStatus;
-
-                var atRiskThreshold = atRiskByPriority.TryGetValue(ticket.PriorityId, out var percent)
-                    ? percent
-                    : slaOptions.AtRiskThresholdPercent;
-
-                ticket.RefreshSlaStatus(now, atRiskThreshold);
-
-                if (ticket.SlaStatus == previousState)
-                {
-                    continue;
-                }
-
-                transitions++;
-
-                var recipients = new List<Guid> { ticket.RequesterId };
-
-                if (ticket.AssignedToId is not null)
-                {
-                    recipients.Add(ticket.AssignedToId.Value);
-                }
-
-                var isBreach = ticket.SlaStatus == SlaStatus.Breached;
-
-                foreach (var recipient in recipients.Distinct())
-                {
-                    notifications.Add(new NotificationMessage(
-                        recipient,
-                        isBreach ? NotificationType.SlaBreached : NotificationType.SlaNearBreach,
-                        isBreach ? "SLA breached" : "SLA at risk",
-                        isBreach
-                            ? $"Ticket {ticket.TicketNumber} '{ticket.Title}' has breached its SLA target."
-                            : $"Ticket {ticket.TicketNumber} '{ticket.Title}' is approaching its SLA deadline.",
-                        nameof(Ticket),
-                        ticket.Id.ToString()));
-                }
-            }
-
-            if (transitions > 0)
-            {
-                await dbContext.SaveChangesAsync(cancellationToken);
-                await notificationService.NotifyManyAsync(notifications, cancellationToken);
-
-                if (notificationsOptions.EmailEnabled && notifications.Count > 0)
-                {
-                    await SendEmailsAsync(dbContext, emailSender, notifications, cancellationToken);
-                }
-            }
-
-            _logger.LogInformation(
-                "SLA monitor evaluated {TicketCount} ticket(s) and recorded {TransitionCount} state change(s).",
-                candidates.Count,
-                transitions);
-        }
-        finally
-        {
-            await DatabaseJobLock.ReleaseAsync(dbContext, JobName, CancellationToken.None);
         }
     }
 

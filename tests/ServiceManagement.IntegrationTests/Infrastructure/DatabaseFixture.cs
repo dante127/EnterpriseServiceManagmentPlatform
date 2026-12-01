@@ -1,6 +1,8 @@
 using Microsoft.EntityFrameworkCore;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Infrastructure.Persistence;
+using ServiceManagement.Infrastructure.Persistence.Seed;
+using ServiceManagement.Infrastructure.Security;
 using Testcontainers.MsSql;
 
 namespace ServiceManagement.IntegrationTests.Infrastructure;
@@ -85,16 +87,75 @@ public sealed class DatabaseFixture : IAsyncLifetime
         return new ApplicationDbContext(options);
     }
 
-    /// <summary>Removes all business data so each test starts from a known state.</summary>
+    /// <summary>
+    /// Removes every seeded row so each test starts from a known state.
+    ///
+    /// This used to delete only the ticket-side tables, which left the seeded users in
+    /// place. <c>DatabaseSeeder.SeedAsync</c> treats "any user exists" as "already
+    /// bootstrapped" and returns immediately, so a test that reset after another test had
+    /// run got the seeded users and no tickets: helpers that read the first ticket threw
+    /// <c>InvalidOperationException: Sequence contains no elements</c>.
+    ///
+    /// The deletes run in one transaction, and that is not incidental. An earlier version
+    /// ordered them wrongly and stopped halfway on a foreign-key error, leaving a database
+    /// with no services but the seeded users still present - so the re-seed short-circuited
+    /// and every later test failed on unrelated-looking data. All or nothing means a future
+    /// ordering mistake fails one test loudly instead of poisoning the rest of the run.
+    ///
+    /// Order matters, children before parents, because these are real foreign keys:
+    /// <c>Services.DefaultSlaPolicyId</c> references <c>SlaPolicies</c>, so services must
+    /// be deleted before the policies they point at.
+    /// </summary>
     public async Task ResetAsync()
     {
         await using var context = CreateContext();
 
+        await using var transaction = await context.Database.BeginTransactionAsync();
+
+        // Ticket-side data.
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TicketAssignmentHistory");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TicketComments");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Tickets");
+
+        // Work queues and audit trail.
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Notifications");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.NotificationOutbox");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditLogs");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.RefreshTokens");
+
+        // Identity: memberships and grants before the rows they point at.
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TeamMembers");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Teams");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.UserRoles");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Users");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.RolePermissions");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Roles");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Permissions");
+
+        // Catalog and organisation. Services point at both a category and an SLA policy,
+        // so they are deleted before either; departments point at the organisation.
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Services");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.SlaPolicies");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.ServiceCategories");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.ServicePriorities");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Departments");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Organizations");
+
+        await transaction.CommitAsync();
+
+        // Re-seed immediately, so "reset and test" always starts from the documented baseline.
+        //
+        // Most tests called ResetAsync and then built on the seeded catalog and accounts
+        // without seeding them, which worked only because the old reset left identity data
+        // behind. Once the reset became a true reset those tests found an empty database.
+        // Restoring the baseline here keeps every caller's starting state identical, and
+        // makes the dependency explicit rather than accidental.
+        await using var seedContext = CreateContext();
+
+        await DatabaseSeeder.SeedAsync(
+            seedContext,
+            new IdentityPasswordHasher(),
+            Clock);
     }
 
     public ApplicationDbContext CreateContextWithoutTracking()

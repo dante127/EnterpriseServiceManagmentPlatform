@@ -1,6 +1,7 @@
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
@@ -37,7 +38,7 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
     private readonly ICurrentUserService _currentUser;
     private readonly IDateTimeProvider _clock;
     private readonly AuthOptions _authOptions;
-    private readonly Microsoft.Extensions.Logging.ILogger<LoginCommandHandler> _logger;
+    private readonly ILogger<LoginCommandHandler> _logger;
 
     public LoginCommandHandler(
         IApplicationDbContext dbContext,
@@ -47,7 +48,7 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
         ICurrentUserService currentUser,
         IDateTimeProvider clock,
         IOptions<AuthOptions> authOptions,
-        Microsoft.Extensions.Logging.ILogger<LoginCommandHandler> logger)
+        ILogger<LoginCommandHandler> logger)
     {
         _dbContext = dbContext;
         _passwordHasher = passwordHasher;

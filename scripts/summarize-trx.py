@@ -38,6 +38,14 @@ MAX_CONSOLE_TAIL = 1800
 # called it - and for a helper like the seeder, the caller is the whole diagnosis.
 MAX_FRAMES = 6
 
+# Lines in a captured console log that indicate a server-side failure. A test that gets a
+# 500 only sees the status code; the exception behind it is written here by the API.
+EXCEPTION_MARKERS = (
+    "Exception",
+    "Unhandled",
+    "fail:",
+) 
+
 
 def escape(text: str) -> str:
     """Escape the characters GitHub uses to delimit workflow commands."""
@@ -135,6 +143,20 @@ def emit_console_tail(log_path: Path) -> None:
 
     if not lines:
         return
+
+    # A server-side 500 surfaces in the test only as "status code does not indicate
+    # success". The exception that caused it is logged here and nowhere else, so those
+    # lines are worth more than the tail: the tail is usually the last request, not the
+    # first failure.
+    interesting = [
+        line
+        for line in lines
+        if any(marker in line for marker in EXCEPTION_MARKERS)
+    ]
+
+    if interesting:
+        excerpt = " / ".join(interesting[:12])[:MAX_CONSOLE_TAIL]
+        print(f"::error title=Exceptions in {log_path}::{escape(excerpt)}")
 
     tail = " / ".join(lines[-15:])[:MAX_CONSOLE_TAIL]
     print(f"::error title=Output of {log_path}::{escape(tail)}")

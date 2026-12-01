@@ -25,6 +25,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public string JwtSigningKey { get; set; } =
         "api-test-signing-key-that-is-long-enough-1234567890";
 
+    /// <summary>Overridable so the lockout tests can use a short threshold.</summary>
+    public int MaxFailedLoginAttempts { get; set; } = 5;
+
+    /// <summary>Overridable so the lockout tests can use a short window.</summary>
+    public int LockoutMinutes { get; set; } = 15;
+
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseEnvironment("Testing");
@@ -49,6 +55,13 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 ["Jwt:Audience"] = "ServiceManagement.Tests",
                 ["Jwt:SigningKey"] = JwtSigningKey,
                 ["Jwt:AccessTokenMinutes"] = "30",
+
+                ["Auth:MaxFailedLoginAttempts"] = MaxFailedLoginAttempts.ToString(),
+                ["Auth:LockoutMinutes"] = LockoutMinutes.ToString(),
+
+                // Rate limiting is per partition and would otherwise trip across the
+                // attempts these tests make on purpose.
+                ["RateLimit:PermitsPerWindow"] = "1000",
 
                 ["Cors:AllowedOrigins:0"] = "http://localhost:5173"
             });

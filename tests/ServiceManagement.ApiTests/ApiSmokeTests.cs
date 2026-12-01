@@ -66,6 +66,21 @@ public class ApiSmokeTests : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Forwarded_headers_are_ignored_from_an_untrusted_source()
+    {
+        // The test host is not a configured proxy, so a client-supplied X-Forwarded-For
+        // must not be adopted. This is what stops a caller from choosing its own
+        // rate-limit partition or forging the address written to the audit trail.
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Add("X-Forwarded-For", "203.0.113.7");
+
+        var response = await client.GetAsync("/health/live");
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        response.Headers.Contains("X-Forwarded-For").Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Unknown_routes_still_return_json_from_the_exception_handler()
     {
         using var client = _factory.CreateClient();

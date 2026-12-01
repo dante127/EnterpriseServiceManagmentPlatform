@@ -7,7 +7,11 @@ public static class AuditActions
     public const string LoginFailed = "LoginFailed";
     public const string Logout = "Logout";
     public const string TokenRefreshed = "TokenRefreshed";
+    public const string TokenReuseDetected = "TokenReuseDetected";
+    public const string SessionRevoked = "SessionRevoked";
     public const string PasswordChanged = "PasswordChanged";
+    public const string AccountLockedOut = "AccountLockedOut";
+    public const string LoginBlocked = "LoginBlocked";
 
     public const string UserCreated = "UserCreated";
     public const string UserUpdated = "UserUpdated";

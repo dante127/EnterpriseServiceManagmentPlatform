@@ -6,6 +6,7 @@ using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
+using ServiceManagement.Application.Common.Security;
 using ServiceManagement.Domain.Auditing;
 using ServiceManagement.Domain.Notifications;
 using ServiceManagement.Domain.Organizations;
@@ -125,7 +126,18 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
             throw new NotFoundException(nameof(ServicePriority), priorityId);
         }
 
-        var requesterId = request.RequesterId ?? _currentUser.RequireUserId();
+        var callerId = _currentUser.RequireUserId();
+
+        // Only agent-facing roles may raise a ticket on somebody else's behalf. Without
+        // this a requester could file (and later read) tickets impersonating a colleague.
+        if (request.RequesterId is not null &&
+            request.RequesterId != callerId &&
+            !TicketAccessPolicy.CanActForOtherRequesters(_currentUser.Permissions))
+        {
+            throw new ForbiddenException("You may only raise tickets for yourself.");
+        }
+
+        var requesterId = request.RequesterId ?? callerId;
 
         if (!await _dbContext.Users.AnyAsync(user => user.Id == requesterId, cancellationToken))
         {

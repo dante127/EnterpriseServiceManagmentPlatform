@@ -1,8 +1,10 @@
 using System.Text.Json;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Serilog;
+using ServiceManagement.Api.Configuration;
 using ServiceManagement.Api.Extensions;
 using ServiceManagement.Api.Middleware;
 using ServiceManagement.Application.Common.Interfaces;
@@ -18,6 +20,12 @@ public static class WebApplicationExtensions
     public static WebApplication UseApiLayer(this WebApplication app)
     {
         ArgumentNullException.ThrowIfNull(app);
+
+        // Resolve the real client address before anything reads Connection.RemoteIpAddress:
+        // rate limiting partitions on it and the audit trail records it. Trust is limited to
+        // the configured proxies/networks, so a spoofed X-Forwarded-For is ignored.
+        app.UseForwardedHeaders(
+            ForwardedHeadersConfiguration.Apply(new ForwardedHeadersOptions(), app.Configuration));
 
         // Correlation id first so every later component (and the audit trail) can use it.
         app.UseMiddleware<CorrelationIdMiddleware>();

@@ -181,6 +181,17 @@ non-alphanumeric character.
 | POST | `/tickets/{id}/comments` | `tickets.comment` |
 | DELETE | `/tickets/{id}` | `tickets.delete` |
 
+### Visibility
+
+A caller holding an agent-facing permission (`tickets.assign`, `tickets.update`, `tickets.manage` or
+`reports.read`) sees every ticket. A requester — anyone else with `tickets.read` — sees **only tickets they
+raised**: the scope is applied in SQL to the list, the detail and the history endpoints, and a `requesterId`
+query filter can only narrow it further. Reading a ticket outside that scope answers `404 NotFound` rather
+than `403`, so the existence of other requesters' tickets is not disclosed.
+
+`POST /tickets` accepts `requesterId` only for agent-facing callers; a requester supplying somebody else's
+id gets `403 Forbidden`.
+
 ### Search filters
 
 `ticketNumber`, `title`, `status`, `priorityId`, `categoryId`, `serviceId`, `requesterId`, `assignedToId`,

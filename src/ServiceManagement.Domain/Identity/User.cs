@@ -51,6 +51,16 @@ public class User : AuditableEntity
 
     public DateTimeOffset? LastLoginAt { get; private set; }
 
+    /// <summary>
+    /// Consecutive failed sign-in attempts since the last success. Reset to zero by a
+    /// successful login, so a legitimate user who mistypes a password a few times is not
+    /// locked out permanently.
+    /// </summary>
+    public int FailedLoginCount { get; private set; }
+
+    /// <summary>Set while the account is temporarily locked after too many failures.</summary>
+    public DateTimeOffset? LockoutEndsAt { get; private set; }
+
     public Guid? OrganizationId { get; private set; }
 
     public Guid? DepartmentId { get; private set; }
@@ -85,7 +95,43 @@ public class User : AuditableEntity
         SecurityStamp = Guid.NewGuid().ToString("N");
     }
 
-    public void RecordLogin(DateTimeOffset at) => LastLoginAt = at;
+    public void RecordLogin(DateTimeOffset at)
+    {
+        LastLoginAt = at;
+        FailedLoginCount = 0;
+        LockoutEndsAt = null;
+    }
+
+    /// <summary>
+    /// Records a failed sign-in and locks the account once <paramref name="maxFailedAttempts"/>
+    /// consecutive failures are reached. Returns the instant the lockout expires, or
+    /// <c>null</c> when the account is still usable.
+    /// </summary>
+    public DateTimeOffset? RegisterFailedLogin(
+        DateTimeOffset at,
+        int maxFailedAttempts,
+        TimeSpan lockoutDuration)
+    {
+        FailedLoginCount++;
+
+        if (FailedLoginCount < Math.Max(1, maxFailedAttempts))
+        {
+            return null;
+        }
+
+        LockoutEndsAt = at.Add(lockoutDuration);
+        return LockoutEndsAt;
+    }
+
+    /// <summary>True while the account is inside an active lockout window.</summary>
+    public bool IsLockedOut(DateTimeOffset at) => LockoutEndsAt is not null && at < LockoutEndsAt;
+
+    /// <summary>Clears an elapsed lockout and the failure counter that caused it.</summary>
+    public void ClearLockout()
+    {
+        LockoutEndsAt = null;
+        FailedLoginCount = 0;
+    }
 
     public void AssignToOrganization(Guid? organizationId, Guid? departmentId)
     {

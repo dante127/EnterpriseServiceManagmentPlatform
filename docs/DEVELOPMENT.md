@@ -57,6 +57,12 @@ Migrations are also applied automatically at startup when `Database:ApplyMigrati
 | `Auth:RefreshTokenDays` | Refresh token lifetime | 7 |
 | `SecurityStamp:Enabled` | Validate the token's security stamp on every authenticated request (revokes tokens on password change/deactivation) | true |
 | `SecurityStamp:CacheSeconds` | How long a user's stamp is cached for that check | 30 |
+| `Auth:MaxFailedLoginAttempts` | Consecutive failures before an account is locked (0 disables) | 5 |
+| `Auth:LockoutMinutes` | Lockout duration | 15 |
+| `Auth:MaxRefreshTokensPerUser` | Live sessions per user; older ones are revoked on login | 10 |
+| `RateLimit:PermitsPerWindow` / `RateLimit:WindowMinutes` | Credential throttle, per address **and** account | 10 / 1 |
+| `ForwardedHeaders:KnownProxies` / `KnownNetworks` | Sources whose `X-Forwarded-*` is trusted | loopback only |
+| `ForwardedHeaders:ForwardLimit` | Proxy hops allowed to append | 1 |
 | `Redis:Configuration` / `Redis:Enabled` | Distributed cache | `localhost:6379` / true |
 | `Database:CommandTimeoutSeconds` | EF command timeout | 30 |
 | `Database:MaxRetryCount` | Transient-fault retries | 3 |

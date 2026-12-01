@@ -14,20 +14,32 @@ public sealed record GetTicketByIdQuery(Guid TicketId) : IRequest<TicketDetailDt
 public sealed class GetTicketByIdQueryHandler : IRequestHandler<GetTicketByIdQuery, TicketDetailDto>
 {
     private readonly IApplicationDbContext _dbContext;
+    private readonly ICurrentUserService _currentUser;
 
-    public GetTicketByIdQueryHandler(IApplicationDbContext dbContext)
+    public GetTicketByIdQueryHandler(IApplicationDbContext dbContext, ICurrentUserService currentUser)
     {
         _dbContext = dbContext;
+        _currentUser = currentUser;
     }
 
     public async Task<TicketDetailDto> Handle(GetTicketByIdQuery request, CancellationToken cancellationToken)
     {
+        var callerId = _currentUser.RequireUserId();
+
+        // A requester may only open their own tickets. The row is filtered in SQL rather
+        // than checked after loading, so there is no window where another requester's
+        // ticket is materialised in memory.
+        var requesterScope = TicketAccessPolicy.VisibleRequesterScope(_currentUser.Permissions, callerId);
+
         var ticket = await _dbContext.Tickets
             .AsNoTracking()
             .Where(candidate => candidate.Id == request.TicketId && !candidate.IsDeleted)
+            .Where(candidate => requesterScope == null || candidate.RequesterId == requesterScope)
             .ToDetailDto()
             .FirstOrDefaultAsync(cancellationToken);
 
+        // 404 rather than 403 on purpose: answering "forbidden" would confirm the ticket
+        // exists and leak its existence across requesters.
         return ticket ?? throw new Common.Exceptions.NotFoundException(nameof(Ticket), request.TicketId);
     }
 }
@@ -58,10 +70,12 @@ public sealed class SearchTicketsQueryHandler
     : IRequestHandler<SearchTicketsQuery, PagedResult<TicketSummaryDto>>
 {
     private readonly IApplicationDbContext _dbContext;
+    private readonly ICurrentUserService _currentUser;
 
-    public SearchTicketsQueryHandler(IApplicationDbContext dbContext)
+    public SearchTicketsQueryHandler(IApplicationDbContext dbContext, ICurrentUserService currentUser)
     {
         _dbContext = dbContext;
+        _currentUser = currentUser;
     }
 
     public async Task<PagedResult<TicketSummaryDto>> Handle(
@@ -71,6 +85,11 @@ public sealed class SearchTicketsQueryHandler
         var page = Math.Max(request.Page, 1);
         var pageSize = Math.Clamp(request.PageSize, 1, PaginationRequest.MaxPageSize);
 
+        // A requester's window is always forced to their own tickets; a requesterId filter
+        // from the query string cannot widen it, only narrow it further.
+        var callerId = _currentUser.RequireUserId();
+        var requesterScope = TicketAccessPolicy.VisibleRequesterScope(_currentUser.Permissions, callerId);
+
         var specification = new TicketQuerySpecification
         {
             TicketNumber = request.TicketNumber,
@@ -79,7 +98,7 @@ public sealed class SearchTicketsQueryHandler
             PriorityId = request.PriorityId,
             CategoryId = request.CategoryId,
             ServiceId = request.ServiceId,
-            RequesterId = request.RequesterId,
+            RequesterId = requesterScope ?? request.RequesterId,
             AssignedToId = request.AssignedToId,
             AssignedTeamId = request.AssignedTeamId,
             SlaStatus = request.SlaStatus,
@@ -121,9 +140,16 @@ public sealed class GetTicketHistoryQueryHandler : IRequestHandler<GetTicketHist
         GetTicketHistoryQuery request,
         CancellationToken cancellationToken)
     {
+        var callerId = _currentUser.RequireUserId();
+        var requesterScope = TicketAccessPolicy.VisibleRequesterScope(_currentUser.Permissions, callerId);
+
         var ticketExists = await _dbContext.Tickets
             .AsNoTracking()
-            .AnyAsync(ticket => ticket.Id == request.TicketId && !ticket.IsDeleted, cancellationToken);
+            .AnyAsync(
+                ticket => ticket.Id == request.TicketId
+                    && !ticket.IsDeleted
+                    && (requesterScope == null || ticket.RequesterId == requesterScope),
+                cancellationToken);
 
         if (!ticketExists)
         {

@@ -719,6 +719,9 @@ Stated plainly, because a portfolio project that hides its edges is not credible
 8. **Notifications are poll-based.** Clients poll `GET /api/v1/notifications`; there is no SignalR/WebSocket channel.
 9. **No refresh-token binding to device/user agent.** Rotation and reuse detection are implemented, but
    tokens are not bound to a specific client fingerprint.
+10. **Ticket visibility is role-shaped, not team-shaped.** Requesters are scoped to their own tickets and
+    agents see the whole organisation; there is no per-team or per-department isolation yet. Account
+    lockout is also a deliberate denial-of-service trade-off: enough failures can lock a known account.
 
 ---
 

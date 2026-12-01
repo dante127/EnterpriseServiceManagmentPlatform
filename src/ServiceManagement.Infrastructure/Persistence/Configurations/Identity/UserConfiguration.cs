@@ -48,6 +48,13 @@ public sealed class UserConfiguration : IEntityTypeConfiguration<User>
 
         builder.HasIndex(user => user.IsActive);
 
+        // Lockout state drives the sign-in decision, so it is part of the aggregate.
+        builder.Property(user => user.FailedLoginCount)
+            .HasDefaultValue(0)
+            .IsRequired();
+
+        builder.Property(user => user.LockoutEndsAt);
+
         builder.HasMany(user => user.UserRoles)
             .WithOne(userRole => userRole.User)
             .HasForeignKey(userRole => userRole.UserId)

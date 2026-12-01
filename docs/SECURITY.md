@@ -20,9 +20,11 @@
 | Information disclosure | Verbose error responses | `IExceptionHandler` maps exceptions to fixed messages; internals logged server-side only |
 | Information disclosure | Internal comments leaking | `tickets.comment.internal` permission enforced in the handler; history filter and notifications both exclude them |
 | Information disclosure | Secrets in logs | Passwords/tokens/hashes/keys are never logged; audit JSON passes a redactor before persistence |
-| Denial of service | Credential brute force | Fixed-window rate limit (10/min/IP) on `login` and `refresh` |
+| Denial of service | Credential brute force | Fixed-window rate limit on `login` and `refresh`, partitioned on **client address + targeted account** (so one account cannot be hammered from a botnet, and one noisy account cannot starve everyone else); plus per-account lockout after `Auth:MaxFailedLoginAttempts` consecutive failures |
 | Denial of service | Unbounded queries | Pagination clamped to 100, indexed filters, server-side paging everywhere |
 | Elevation of privilege | Role-name guessing | Permissions are issued as claims from the database; a client cannot claim a permission the token was not issued with |
+| Elevation of privilege | Reading or impersonating other requesters | Requesters (no `tickets.assign`/`tickets.update`/`tickets.manage`/`reports.read`) are scoped to tickets they raised: list, detail and history all filter on the caller, a `requesterId` query filter cannot widen the scope, and `POST /tickets` rejects a `requesterId` that is not the caller. Out-of-scope tickets answer **404**, not 403, so existence is not disclosed |
+| Spoofing | Forged client IP via `X-Forwarded-For` | Forwarded headers are honoured only from configured proxies/networks, with `ForwardLimit` defaulting to 1 |
 | Injection | Malicious input | EF Core parameterised queries; FluentValidation with explicit length/range rules; no raw SQL with user input |
 | Misconfiguration | Committed secrets | `appsettings.json` holds placeholders only; user secrets / environment variables documented; `.env` git-ignored |
 
@@ -59,6 +61,8 @@ sequenceDiagram
 | Rotation | Old token is revoked with `ReplacedByTokenHash` pointing at its successor |
 | Reuse detection | Presenting a revoked token revokes all active tokens for that user and is audited |
 | Logout | Revokes the presented token; idempotent |
+| Session cap | Each login revokes the oldest active tokens above `Auth:MaxRefreshTokensPerUser`, so old sessions do not stay valid indefinitely |
+| Reuse detection audit | A replayed revoked token revokes the whole family **and** writes a `TokenReuseDetected` audit row with the number of tokens invalidated |
 | Password change | Rotates the security stamp, evicts the cached stamp, and revokes all refresh tokens — existing access tokens are rejected on their next request |
 | Deactivation | Same as password change: stamp rotation, cache eviction and refresh token revocation |
 | Stamp validation | `SecurityStampValidator` compares the token's `security_stamp` claim with the account's current stamp and `IsActive` flag; the lookup is cached for `SecurityStamp:CacheSeconds` (default 30) and evicted by the handlers that rotate it. Set `SecurityStamp:Enabled=false` only for tests that do not model accounts |
@@ -129,6 +133,9 @@ sequenceDiagram
 ## 10. Known residual risks (tracked in the final review)
 
 - Rate limiting is per instance; multi-replica deployments should move counters to Redis or the ingress.
+- Lockout is per account and stored in the database, so it is shared across replicas — but a determined
+  attacker can still lock a known account out deliberately (a denial-of-service trade-off inherent to
+  account lockout). The rate limiter bounds the damage.
 - Notifications are poll-based; there is no real-time push channel.
 - E-mail delivery is a logging mock until a provider is wired into `IEmailSender`.
 - No device binding or IP pinning on refresh tokens (rotation + reuse detection only).

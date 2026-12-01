@@ -1,4 +1,6 @@
 using System.Net;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.HttpOverrides;
 
 namespace ServiceManagement.Api.Configuration;
 
@@ -28,16 +30,15 @@ public static class ForwardedHeadersConfiguration
     /// not valid IP addresses or CIDR ranges are ignored rather than silently widening
     /// trust, so a typo can only make the API *less* trusting, never more.
     /// </summary>
-    public static Microsoft.AspNetCore.HttpOverrides.ForwardedHeadersOptions Apply(
-        Microsoft.AspNetCore.HttpOverrides.ForwardedHeadersOptions options,
+    public static ForwardedHeadersOptions Apply(
+        ForwardedHeadersOptions options,
         IConfiguration configuration)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(configuration);
 
         options.ForwardedHeaders =
-            Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
-            | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto;
+            ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
 
         // Only trust the number of hops we actually expect: with more hops allowed a
         // client could append a forged entry that survives the proxy's own append.

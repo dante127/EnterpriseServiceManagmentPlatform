@@ -19,6 +19,9 @@ namespace ServiceManagement.UnitTests.Caching;
 /// </summary>
 public class DistributedCacheServiceTests
 {
+    private static readonly string[] CachedValue = ["a", "b"];
+    private static readonly string[] UnusedValue = ["wrong"];
+
     [Fact]
     public async Task Concurrent_misses_run_the_factory_once()
     {
@@ -53,18 +56,18 @@ public class DistributedCacheServiceTests
         var service = CreateService();
         var invocations = 0;
 
-        await service.SetAsync("catalog:1", new[] { "a", "b" });
+        await service.SetAsync("catalog:1", CachedValue);
 
         var result = await service.GetOrCreateAsync(
             "catalog:1",
             _ =>
             {
                 Interlocked.Increment(ref invocations);
-                return Task.FromResult(new[] { "wrong" });
+                return Task.FromResult(UnusedValue);
             });
 
         invocations.Should().Be(0);
-        result.Should().BeEquivalentTo(new[] { "a", "b" });
+        result.Should().BeEquivalentTo(CachedValue);
     }
 
     [Fact]

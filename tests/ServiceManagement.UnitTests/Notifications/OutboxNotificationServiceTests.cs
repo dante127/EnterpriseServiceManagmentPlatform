@@ -18,12 +18,12 @@ namespace ServiceManagement.UnitTests.Notifications;
 public class OutboxNotificationServiceTests
 {
     [Fact]
-    public void Producing_a_notification_stages_an_outbox_row_without_saving()
+    public async Task Producing_a_notification_stages_an_outbox_row_without_saving()
     {
         using var context = ModelConfigurationTests.CreateContext();
         var service = CreateService(context);
 
-        service.NotifyManyAsync(
+        await service.NotifyManyAsync(
         [
             new NotificationMessage(
                 Guid.NewGuid(),
@@ -32,7 +32,7 @@ public class OutboxNotificationServiceTests
                 "Ticket INC-1 was assigned to you.",
                 "Ticket",
                 Guid.NewGuid().ToString())
-        ]).GetAwaiter().GetResult();
+        ]);
 
         // Staged, not persisted: the producing handler's SaveChanges commits it.
         context.ChangeTracker.Entries<NotificationOutboxMessage>()
@@ -43,7 +43,7 @@ public class OutboxNotificationServiceTests
     }
 
     [Fact]
-    public void The_outbox_row_is_unprocessed_and_inherits_the_payload()
+    public async Task The_outbox_row_is_unprocessed_and_inherits_the_payload()
     {
         using var context = ModelConfigurationTests.CreateContext();
         var service = CreateService(context);
@@ -51,14 +51,14 @@ public class OutboxNotificationServiceTests
         var userId = Guid.NewGuid();
         var ticketId = Guid.NewGuid().ToString();
 
-        service.NotifyAsync(new NotificationMessage(
+        await service.NotifyAsync(new NotificationMessage(
             userId,
             NotificationType.SlaBreached,
             "SLA breached",
             "Ticket INC-7 has breached its SLA target.",
             "Ticket",
             ticketId,
-            "correlation-1")).GetAwaiter().GetResult();
+            "correlation-1"));
 
         var message = context.NotificationOutbox.Local.Single();
 
@@ -72,12 +72,12 @@ public class OutboxNotificationServiceTests
     }
 
     [Fact]
-    public void An_empty_batch_stages_nothing()
+    public async Task An_empty_batch_stages_nothing()
     {
         using var context = ModelConfigurationTests.CreateContext();
         var service = CreateService(context);
 
-        service.NotifyManyAsync([]).GetAwaiter().GetResult();
+        await service.NotifyManyAsync([]);
 
         context.ChangeTracker.Entries<NotificationOutboxMessage>().Should().BeEmpty();
     }

@@ -177,7 +177,9 @@ public static class WebApplicationExtensions
     /// <summary>Polls the database until it answers or the timeout elapses.</summary>
     private static async Task<bool> WaitForDatabaseAsync(
         ApplicationDbContext dbContext,
-        ILogger logger,
+        // Qualified: `using Serilog;` in this file brings Serilog.ILogger into scope, so the
+        // unqualified name is ambiguous.
+        Microsoft.Extensions.Logging.ILogger logger,
         int timeoutSeconds)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);

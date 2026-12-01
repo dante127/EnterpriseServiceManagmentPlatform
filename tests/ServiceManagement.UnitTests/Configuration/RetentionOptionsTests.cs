@@ -2,7 +2,7 @@ using FluentAssertions;
 using ServiceManagement.Application.Common.Options;
 using Xunit;
 
-namespace ServiceManagement.UnitTests.Options;
+namespace ServiceManagement.UnitTests.Configuration;
 
 /// <summary>
 /// Audit retention destroys security-relevant history, so the guard rail around it is

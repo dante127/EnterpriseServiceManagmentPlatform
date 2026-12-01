@@ -120,7 +120,13 @@ public class TicketLifecycleApiTests : IClassFixture<DatabaseFixture>
         // 7. The requester receives a notification about the flow.
         client.DefaultRequestHeaders.Authorization = new("Bearer", await LoginAsRequesterAsync(factory, client));
         var notifications = await client.GetStringAsync("/api/v1/notifications");
-        JsonNode.Parse(notifications)!["data"]!.AsArray().Should().NotBeEmpty();
+
+        // "data" is the paged envelope, not an array: { items, totalCount, ... }. Reading it
+        // as an array threw "The node must be of type 'JsonArray'", which is what this test
+        // has always done - it never ran far enough to reach the line before now.
+        var notificationPage = JsonNode.Parse(notifications)!["data"]!;
+        notificationPage["items"]!.AsArray().Should().NotBeEmpty();
+        notificationPage["totalCount"]!.GetValue<int>().Should().BeGreaterThan(0);
 
         factory.Dispose();
     }

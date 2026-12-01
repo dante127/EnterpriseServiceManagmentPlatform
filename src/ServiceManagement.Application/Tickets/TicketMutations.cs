@@ -1,12 +1,15 @@
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
 using ServiceManagement.Application.Common.Interfaces;
+using ServiceManagement.Application.Common.Options;
 using ServiceManagement.Domain.Auditing;
 using ServiceManagement.Domain.Notifications;
 using ServiceManagement.Domain.Organizations;
+using ServiceManagement.Domain.ServiceCatalog;
 using ServiceManagement.Domain.Tickets;
 
 namespace ServiceManagement.Application.Tickets;
@@ -36,20 +39,27 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
     private readonly IApplicationDbContext _dbContext;
     private readonly IAuditService _auditService;
     private readonly ICurrentUserService _currentUser;
+    private readonly IDateTimeProvider _clock;
+    private readonly SlaOptions _slaOptions;
 
     public UpdateTicketCommandHandler(
         IApplicationDbContext dbContext,
         IAuditService auditService,
-        ICurrentUserService currentUser)
+        ICurrentUserService currentUser,
+        IDateTimeProvider clock,
+        IOptions<SlaOptions> slaOptions)
     {
         _dbContext = dbContext;
         _auditService = auditService;
         _currentUser = currentUser;
+        _clock = clock;
+        _slaOptions = slaOptions.Value;
     }
 
     public async Task<TicketDetailDto> Handle(UpdateTicketCommand request, CancellationToken cancellationToken)
     {
         var ticket = await _dbContext.Tickets
+            .Include(candidate => candidate.Service)
             .FirstOrDefaultAsync(candidate => candidate.Id == request.TicketId, cancellationToken)
             ?? throw new NotFoundException(nameof(Ticket), request.TicketId);
 
@@ -57,11 +67,15 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
 
         var previous = new { ticket.Title, ticket.Description, ticket.CategoryId, ticket.PriorityId };
 
-        ticket.UpdateDetails(request.Title, request.Description, request.CategoryId, request.PriorityId ?? ticket.PriorityId);
+        var priorityChanged = ticket.UpdateDetails(
+            request.Title,
+            request.Description,
+            request.CategoryId,
+            request.PriorityId ?? ticket.PriorityId);
 
-        if (request.PriorityId is not null && request.PriorityId != previous.PriorityId)
+        if (priorityChanged)
         {
-            await RecalculateSlaAsync(ticket, request.PriorityId.Value, cancellationToken);
+            await RecalculateSlaAsync(ticket, cancellationToken);
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
@@ -81,23 +95,49 @@ public sealed class UpdateTicketCommandHandler : IRequestHandler<UpdateTicketCom
         return await TicketQueries.LoadDetailAsync(_dbContext, ticket.Id, cancellationToken);
     }
 
-    private async Task RecalculateSlaAsync(Ticket ticket, Guid priorityId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Re-derives the deadlines after a priority change, using the same precedence as
+    /// ticket creation: the service default policy, then an active policy for the new
+    /// priority, then the configured fallback targets. The fallback matters - without it
+    /// a priority without a policy would leave the ticket with no deadlines and it would
+    /// silently stop being monitored.
+    /// </summary>
+    private async Task RecalculateSlaAsync(Ticket ticket, CancellationToken cancellationToken)
     {
-        var policy = await _dbContext.SlaPolicies
+        SlaPolicy? policy = null;
+
+        if (ticket.Service.DefaultSlaPolicyId is not null)
+        {
+            policy = await _dbContext.SlaPolicies
+                .AsNoTracking()
+                .FirstOrDefaultAsync(
+                    candidate => candidate.Id == ticket.Service.DefaultSlaPolicyId && candidate.IsActive,
+                    cancellationToken);
+        }
+
+        policy ??= await _dbContext.SlaPolicies
             .AsNoTracking()
             .FirstOrDefaultAsync(
-                candidate => candidate.PriorityId == priorityId && candidate.IsActive,
+                candidate => candidate.PriorityId == ticket.PriorityId && candidate.IsActive,
                 cancellationToken);
 
-        if (policy is null)
+        var now = _clock.UtcNow;
+
+        if (policy is not null)
         {
+            ticket.ApplySlaPolicy(
+                policy.FirstResponseMinutes,
+                policy.ResolutionMinutes,
+                policy.AtRiskThresholdPercent,
+                now);
             return;
         }
 
         ticket.ApplySlaPolicy(
-            policy.FirstResponseMinutes,
-            policy.ResolutionMinutes,
-            policy.AtRiskThresholdPercent);
+            _slaOptions.FallbackFirstResponseMinutes,
+            _slaOptions.FallbackResolutionMinutes,
+            _slaOptions.AtRiskThresholdPercent,
+            now);
     }
 }
 

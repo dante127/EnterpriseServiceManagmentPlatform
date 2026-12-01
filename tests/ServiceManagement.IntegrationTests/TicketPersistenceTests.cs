@@ -133,6 +133,49 @@ public class TicketPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Editing_details_without_a_priority_change_keeps_the_ticket_inside_sla_monitoring()
+    {
+        Skip.IfNot(_fixture.IsAvailable, _fixture.UnavailableReason);
+        await _fixture.ResetAsync();
+        var scenario = await TestTicket.CreateAsync(_fixture, "TKT-900006");
+
+        await using (var context = _fixture.CreateContext())
+        {
+            var ticket = await context.Tickets.SingleAsync(candidate => candidate.Id == scenario.TicketId);
+
+            // A plain detail edit: the priority is echoed back unchanged, exactly as a UI
+            // client that does not touch the priority field would send it.
+            var priorityChanged = ticket.UpdateDetails(
+                "Laptop will not boot (edited)",
+                ticket.Description,
+                ticket.CategoryId,
+                ticket.PriorityId);
+
+            priorityChanged.Should().BeFalse();
+            await context.SaveChangesAsync();
+        }
+
+        await using (var context = _fixture.CreateContext())
+        {
+            var persisted = await context.Tickets.SingleAsync(candidate => candidate.Id == scenario.TicketId);
+
+            // Previously both deadlines were nulled here and never restored, which also
+            // removed the ticket from the SLA monitor's selection (it filters on
+            // ResolutionDueAt != null).
+            persisted.FirstResponseDueAt.Should().NotBeNull();
+            persisted.ResolutionDueAt.Should().NotBeNull();
+
+            var monitored = await context.Tickets
+                .AnyAsync(candidate =>
+                    candidate.Id == scenario.TicketId
+                    && candidate.ResolutionDueAt != null
+                    && candidate.SlaStatus != Domain.Sla.SlaStatus.Completed);
+
+            monitored.Should().BeTrue();
+        }
+    }
+
+    [SkippableFact]
     public async Task Seeding_twice_does_not_duplicate_reference_data()
     {
         Skip.IfNot(_fixture.IsAvailable, _fixture.UnavailableReason);

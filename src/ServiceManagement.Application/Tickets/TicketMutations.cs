@@ -198,6 +198,7 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
 
         var wasAssigned = ticket.AssignedToId is not null || ticket.AssignedTeamId is not null;
         var previousAssigneeId = ticket.AssignedToId;
+        var historyBefore = ticket.AssignmentHistory.Count;
 
         if (request.AssigneeId is not null)
         {
@@ -224,6 +225,15 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
 
             ticket.AssignToTeam(request.TeamId.Value, changedBy, request.Reason, now);
         }
+
+        // History rows are appended to a backing collection on a ticket that EF is already
+        // tracking. DetectChanges then treats each one as an existing row - it is constructed
+        // with its key populated - and issues an UPDATE that matches nothing, which surfaces
+        // as a concurrency error on the ticket itself. Adding them explicitly states that they
+        // are new. Taken as a slice rather than Last(), because an assignment can record more
+        // than one row.
+        _dbContext.TicketAssignmentHistories.AddRange(
+            ticket.AssignmentHistory.Skip(historyBefore));
 
         var notificationType = wasAssigned
             ? NotificationType.TicketReassigned

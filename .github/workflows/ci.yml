@@ -63,8 +63,7 @@ jobs:
           dotnet test tests/ServiceManagement.UnitTests/ServiceManagement.UnitTests.csproj \
             --no-build \
             --configuration Release \
-            --logger "trivial;verbosity=normal" \
-            --collect:"XPlat Code Coverage" \
+                        --collect:"XPlat Code Coverage" \
             --logger "trx;LogFileName=unit.trx" \
             --results-directory artifacts/unit-tests 2>&1 | tee artifacts/unit-tests/console.log
 
@@ -112,13 +111,15 @@ jobs:
         # actually exercise the database.
         env:
           ESMP_RUN_INTEGRATION_TESTS: "1"
-        run: >
-          dotnet test tests/ServiceManagement.ApiTests/ServiceManagement.ApiTests.csproj
-          --no-build
-          --configuration Release
-          --logger "trivial;verbosity=normal"
-          --logger "trx;LogFileName=api.trx"
-          --results-directory artifacts/api-tests
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/api-tests
+          dotnet test tests/ServiceManagement.ApiTests/ServiceManagement.ApiTests.csproj \
+            --no-build \
+            --configuration Release \
+            --verbosity normal \
+            --logger "trx;LogFileName=api.trx" \
+            --results-directory artifacts/api-tests 2>&1 | tee artifacts/api-tests/console.log
 
       - name: Integration tests
         # Testcontainers starts mcr.microsoft.com/mssql/server:2022-latest on the runner's
@@ -127,13 +128,15 @@ jobs:
         # proving nothing. The `grep` guard afterwards enforces that they actually ran.
         env:
           ESMP_RUN_INTEGRATION_TESTS: "1"
-        run: >
-          dotnet test tests/ServiceManagement.IntegrationTests/ServiceManagement.IntegrationTests.csproj
-          --no-build
-          --configuration Release
-          --logger "trivial;verbosity=normal"
-          --logger "trx;LogFileName=integration.trx"
-          --results-directory artifacts/integration-tests
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/integration-tests
+          dotnet test tests/ServiceManagement.IntegrationTests/ServiceManagement.IntegrationTests.csproj \
+            --no-build \
+            --configuration Release \
+            --verbosity normal \
+            --logger "trx;LogFileName=integration.trx" \
+            --results-directory artifacts/integration-tests 2>&1 | tee artifacts/integration-tests/console.log
 
       - name: Verify the container tests did not all skip
         # A suite that silently skips is the failure mode this whole job exists to

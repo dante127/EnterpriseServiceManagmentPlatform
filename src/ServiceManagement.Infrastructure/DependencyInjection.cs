@@ -1,3 +1,5 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
@@ -8,6 +10,7 @@ using Microsoft.IdentityModel.Tokens;
 using ServiceManagement.Application;
 using ServiceManagement.Application.Common.Interfaces;
 using ServiceManagement.Application.Common.Options;
+using ServiceManagement.Application.Common.Security;
 using ServiceManagement.Infrastructure.Auditing;
 using ServiceManagement.Infrastructure.BackgroundJobs;
 using ServiceManagement.Infrastructure.Caching;
@@ -53,6 +56,7 @@ public static class DependencyInjection
         services.Configure<SlaOptions>(configuration.GetSection(SlaOptions.SectionName));
         services.Configure<BackgroundJobOptions>(configuration.GetSection(BackgroundJobOptions.SectionName));
         services.Configure<NotificationsOptions>(configuration.GetSection(NotificationsOptions.SectionName));
+        services.Configure<SecurityStampOptions>(configuration.GetSection(SecurityStampOptions.SectionName));
     }
 
     private static void AddPersistence(this IServiceCollection services, IConfiguration configuration)
@@ -125,8 +129,12 @@ public static class DependencyInjection
         services.AddSingleton<IDateTimeProvider, SystemDateTimeProvider>();
         services.AddSingleton<IPasswordHasher, IdentityPasswordHasher>();
         services.AddScoped<IJwtTokenService, JwtTokenService>();
+        services.AddScoped<ISecurityStampValidator, SecurityStampValidator>();
 
         var jwtOptions = configuration.GetSection(JwtOptions.SectionName).Get<JwtOptions>() ?? new JwtOptions();
+        var securityStampOptions =
+            configuration.GetSection(SecurityStampOptions.SectionName).Get<SecurityStampOptions>()
+            ?? new SecurityStampOptions();
 
         services
             .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -153,6 +161,50 @@ public static class DependencyInjection
                 // 401/403 responses use the same envelope as every other endpoint.
                 options.Events = new JwtBearerEvents
                 {
+                    // A signature-valid token can still be stale: deactivation and password
+                    // change rotate the user's security stamp, so a token issued before the
+                    // rotation must stop working immediately rather than at its expiry.
+                    OnTokenValidated = async context =>
+                    {
+                        if (!securityStampOptions.Enabled)
+                        {
+                            return;
+                        }
+
+                        var principal = context.Principal;
+
+                        if (principal is null)
+                        {
+                            context.Fail("The token does not identify a user.");
+                            return;
+                        }
+
+                        // "sub" is mapped to ClaimTypes.NameIdentifier on the way in, so
+                        // check both names rather than assuming the inbound mapping.
+                        var subject = principal.FindFirstValue(JwtRegisteredClaimNames.Sub)
+                            ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
+
+                        var stamp = principal.FindFirstValue(PermissionClaims.SecurityStamp);
+
+                        if (!Guid.TryParse(subject, out var userId))
+                        {
+                            context.Fail("The token does not identify a user.");
+                            return;
+                        }
+
+                        var validator = context.HttpContext.RequestServices
+                            .GetRequiredService<ISecurityStampValidator>();
+
+                        var stillValid = await validator.IsTokenStillValidAsync(
+                            userId,
+                            stamp,
+                            context.HttpContext.RequestAborted);
+
+                        if (!stillValid)
+                        {
+                            context.Fail("The session has been revoked. Sign in again.");
+                        }
+                    },
                     OnChallenge = async context =>
                     {
                         context.HandleResponse();

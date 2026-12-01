@@ -64,7 +64,7 @@ boundary of that statement: `CA1848/CA1873` (LoggerMessage source generation for
 | --- | --- |
 | Refresh-token binding | **Open.** Tokens are rotated and reuse is detected, but they are not bound to a device or user agent |
 | Rate limiting scope | **Open.** Per-instance counters; multi-replica deployments need distributed limiting |
-| Secret rotation | **Partially addressed.** Security stamps invalidate tokens on password change/deactivation, but there is no admin-triggered global sign-out |
+| Secret rotation | **Addressed.** Access tokens carry the security stamp and `SecurityStampValidator` checks it on every authenticated request, so password change, deactivation and re-authentication revoke existing tokens immediately. There is still no admin-triggered "sign out all devices" switch for a single user beyond deactivation |
 | Audit payload size | **Watch.** Old/new JSON snapshots can grow; sensitive keys are redacted, large values are not truncated |
 | TLS termination | **Deployment concern.** The API expects TLS at the ingress; HSTS is not configured in the app |
 | Attachment handling | **Not implemented**, so upload-related attack surface is not present either |
@@ -81,11 +81,15 @@ boundary of that statement: `CA1848/CA1873` (LoggerMessage source generation for
 
 ## 7. Missing tests
 
+Covered since the first review: editing a ticket no longer strands its SLA deadlines (domain unit test plus
+a container-backed persistence test), the committed signing-key placeholder is rejected (unit tests), and
+token revocation after a stamp rotation is proven end to end (`SecurityStampRevocationTests`).
+
 | Gap | Priority |
 | --- | --- |
 | Container-backed run of the full HTTP lifecycle in CI | High |
 | Concurrency test at the application-handler level (two `Mediator.Send` calls racing) | Medium |
-| Idempotency under simultaneous (not sequential) duplicate requests | Medium |
+| Idempotency under simultaneous (not sequential) duplicate requests — the catch-and-replay path is only exercised in a container test | Medium |
 | `SlaMonitorWorker` unit test for a state transition and notification emission | Medium |
 | `AuditService` redaction unit test | Medium |
 | Load profile for `GET /api/v1/tickets` with realistic data volume | Low until performance matters |

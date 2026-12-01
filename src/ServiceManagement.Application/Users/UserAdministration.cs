@@ -24,17 +24,20 @@ public sealed class SetUserActivationCommandHandler : IRequestHandler<SetUserAct
     private readonly IApplicationDbContext _dbContext;
     private readonly IAuditService _auditService;
     private readonly ICurrentUserService _currentUser;
+    private readonly ICacheService _cache;
     private readonly IDateTimeProvider _clock;
 
     public SetUserActivationCommandHandler(
         IApplicationDbContext dbContext,
         IAuditService auditService,
         ICurrentUserService currentUser,
+        ICacheService cache,
         IDateTimeProvider clock)
     {
         _dbContext = dbContext;
         _auditService = auditService;
         _currentUser = currentUser;
+        _cache = cache;
         _clock = clock;
     }
 
@@ -69,6 +72,10 @@ public sealed class SetUserActivationCommandHandler : IRequestHandler<SetUserAct
         }
 
         await _dbContext.SaveChangesAsync(cancellationToken);
+
+        // The stamp changed on deactivation (and reactivation must not inherit a stale
+        // "inactive" answer), so the cached token check has to be evicted.
+        await _cache.RemoveAsync(Common.Caching.CacheKeys.SecurityStamp(user.Id), cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(

@@ -55,6 +55,8 @@ Migrations are also applied automatically at startup when `Database:ApplyMigrati
 | `Jwt:SigningKey` | HMAC-SHA256 key, **≥32 chars** | placeholder — must be set |
 | `Jwt:AccessTokenMinutes` | Access token lifetime | 30 |
 | `Auth:RefreshTokenDays` | Refresh token lifetime | 7 |
+| `SecurityStamp:Enabled` | Validate the token's security stamp on every authenticated request (revokes tokens on password change/deactivation) | true |
+| `SecurityStamp:CacheSeconds` | How long a user's stamp is cached for that check | 30 |
 | `Redis:Configuration` / `Redis:Enabled` | Distributed cache | `localhost:6379` / true |
 | `Database:CommandTimeoutSeconds` | EF command timeout | 30 |
 | `Database:MaxRetryCount` | Transient-fault retries | 3 |

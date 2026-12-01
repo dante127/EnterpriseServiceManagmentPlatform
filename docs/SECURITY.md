@@ -13,7 +13,7 @@
 
 | Threat | Vector | Control |
 | --- | --- | --- |
-| Spoofing | Stolen access token | 30-minute lifetime, HTTPS-only metadata (`RequireHttpsMetadata = true`), security stamp rotation on password change/deactivation |
+| Spoofing | Stolen access token | 30-minute lifetime, HTTPS-only metadata (`RequireHttpsMetadata = true`), and a **security stamp check on every authenticated request** (`JwtBearerEvents.OnTokenValidated`), so password change and deactivation revoke tokens immediately instead of at expiry |
 | Spoofing | Stolen refresh token | 64 random bytes, stored **hashed** (SHA-256), rotated on every use, reuse detection revokes the family |
 | Tampering | Arbitrary status/field writes | Domain-enforced workflow, `rowversion` optimistic concurrency, DTO-only projections |
 | Repudiation | "I never did that" | `AuditLogs` with actor, action, entity, IP, correlation id and old/new JSON snapshots; login failures audited too |
@@ -59,8 +59,9 @@ sequenceDiagram
 | Rotation | Old token is revoked with `ReplacedByTokenHash` pointing at its successor |
 | Reuse detection | Presenting a revoked token revokes all active tokens for that user and is audited |
 | Logout | Revokes the presented token; idempotent |
-| Password change | Rotates the security stamp (invalidates access tokens) and revokes all refresh tokens |
-| Deactivation | Same as password change: stamp rotation plus refresh token revocation |
+| Password change | Rotates the security stamp, evicts the cached stamp, and revokes all refresh tokens — existing access tokens are rejected on their next request |
+| Deactivation | Same as password change: stamp rotation, cache eviction and refresh token revocation |
+| Stamp validation | `SecurityStampValidator` compares the token's `security_stamp` claim with the account's current stamp and `IsActive` flag; the lookup is cached for `SecurityStamp:CacheSeconds` (default 30) and evicted by the handlers that rotate it. Set `SecurityStamp:Enabled=false` only for tests that do not model accounts |
 
 ## 4. Password handling
 
@@ -99,8 +100,10 @@ sequenceDiagram
 
 - `appsettings.json` contains placeholders and an explanatory comment; the API refuses to start with an
   unconfigured connection string and fails with a clear message.
-- `JwtTokenService` throws a descriptive exception if the signing key is missing or shorter than 32
-  characters — a misconfiguration fails loudly at the first token request, not silently forever.
+- `JwtTokenService` throws a descriptive exception if the signing key is missing, shorter than 32
+  characters, **or still equal to the placeholder committed in `appsettings.json`** (`__SET_VIA_...__`).
+  The placeholder is longer than 32 characters, so a length check alone would have let a deployment sign
+  tokens with a key that is public in source control.
 - `Jwt:RequireHttpsMetadata` stays `true`, so bearer tokens are never exchanged over plain HTTP in
   production configuration.
 

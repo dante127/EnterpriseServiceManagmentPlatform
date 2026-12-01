@@ -40,6 +40,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 ["Redis:Enabled"] = "false",
                 ["Notifications:EmailEnabled"] = "false",
 
+                // The stamp check reads the user table on every authenticated request, so it
+                // is disabled for the smoke tests that boot without a database. The lifecycle
+                // test has a real database and therefore leaves it enabled.
+                ["SecurityStamp:Enabled"] = DatabaseConnectionString is null ? "false" : "true",
+
                 ["Jwt:Issuer"] = "ServiceManagement.Api.Tests",
                 ["Jwt:Audience"] = "ServiceManagement.Tests",
                 ["Jwt:SigningKey"] = JwtSigningKey,

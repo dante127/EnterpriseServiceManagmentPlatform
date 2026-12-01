@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using ServiceManagement.Application;
@@ -186,6 +187,21 @@ public static class DependencyInjection
                             ?? principal.FindFirstValue(ClaimTypes.NameIdentifier);
 
                         var stamp = principal.FindFirstValue(PermissionClaims.SecurityStamp);
+
+                        // TEMPORARY DIAGNOSTIC - remove once the suite is green.
+                        // Lists the claim types actually present, so a name mismatch
+                        // between what is issued and what is read is visible directly.
+                        var authLogger = context.HttpContext.RequestServices
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("SecurityStampDiagnostic");
+                        authLogger.LogWarning(
+                            "stamp diagnostic: subject={Subject} stampPresent={StampPresent} stamp={Stamp} "
+                            + "issuedStamps={IssuedStamps} claimTypes={ClaimTypes}",
+                            subject,
+                            stamp is not null,
+                            stamp,
+                            string.Join("|", principal.FindAll(PermissionClaims.SecurityStamp).Select(c => c.Value)),
+                            string.Join(",", principal.Claims.Select(c => c.Type).Distinct()));
 
                         if (!Guid.TryParse(subject, out var userId))
                         {

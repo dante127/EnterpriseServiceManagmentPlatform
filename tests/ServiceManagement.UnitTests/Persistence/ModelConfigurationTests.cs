@@ -23,7 +23,13 @@ public class ModelConfigurationTests
     internal static ApplicationDbContext CreateContext()
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
-            .UseSqlServer("Server=(localdb)\\MSSQLLocalDB;Database=ServiceManagementModelOnly;Trusted_Connection=True;")
+            // LocalDB is Windows-only. Nothing here connects - the model is built offline
+            // and `context.Model` never opens a connection - but a test that reads a DbSet
+            // would try to, and fail on Linux. Use a plain unreachable connection string so
+            // the two platforms behave identically.
+            .UseSqlServer(
+                "Server=127.0.0.1,65535;Database=ServiceManagementModelOnly;"
+                + "User Id=sa;Pwd=ModelOnly1!;TrustServerCertificate=True;Connect Timeout=1")
             .Options;
 
         return new ApplicationDbContext(options);
@@ -128,19 +134,20 @@ public class ModelConfigurationTests
                 "the whole point is to index only the live rows");
         }
 
-        // The indexes they replaced must be gone: an unused index is pure write cost.
+        // The bare indexes for the *query* columns must be gone - Status, SlaStatus,
+        // ReportedAt and ResolutionDueAt were single-column and could not serve the
+        // soft-delete filter. RequesterId, AssignedToId and AssignedTeamId are excluded
+        // deliberately: they are foreign keys, EF requires an index leading on each, and
+        // the composite (which leads on IsDeleted) cannot satisfy that requirement.
         var singleColumn = context.Model.FindEntityType(typeof(Ticket))!
             .GetIndexes()
             .Where(index => index.Properties.Count == 1)
             .Select(index => index.Properties[0].Name)
             .ToList();
 
-        // A plain collection assertion, because FluentAssertions has no NotContain for a
-        // set of expected values - the intersection has to be empty.
         singleColumn.Should().NotIntersectWith(
         [
-            nameof(Ticket.Status), nameof(Ticket.SlaStatus), nameof(Ticket.ReportedAt),
-            nameof(Ticket.RequesterId), nameof(Ticket.AssignedToId), nameof(Ticket.AssignedTeamId)
+            nameof(Ticket.Status), nameof(Ticket.SlaStatus), nameof(Ticket.ReportedAt)
         ]);
     }
 

@@ -947,6 +947,12 @@ namespace ServiceManagement.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("Title");
 
+                    b.HasIndex("AssignedTeamId");
+
+                    b.HasIndex("AssignedToId");
+
+                    b.HasIndex("RequesterId");
+
                     b.HasIndex("IsDeleted", "AssignedTeamId")
                         .HasDatabaseName("IX_Tickets_Live_AssignedTeam")
                         .HasFilter("[IsDeleted] = 0");

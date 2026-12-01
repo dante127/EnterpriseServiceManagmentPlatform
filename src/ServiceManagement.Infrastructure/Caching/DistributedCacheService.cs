@@ -65,6 +65,38 @@ public sealed class DistributedCacheService : ICacheService
         }
     }
 
+    /// <summary>
+    /// Reads a key and reports whether it was there, which <see cref="GetAsync{T}"/> cannot
+    /// do: it returns <c>default</c> for a miss, and for a value type that is
+    /// indistinguishable from a stored zero.
+    /// </summary>
+    private async Task<(bool Found, T? Value)> TryReadAsync<T>(
+        string key,
+        CancellationToken cancellationToken)
+    {
+        if (!_options.Enabled)
+        {
+            return (false, default);
+        }
+
+        try
+        {
+            var payload = await _cache.GetAsync(key, cancellationToken);
+
+            if (payload is null or { Length: 0 })
+            {
+                return (false, default);
+            }
+
+            return (true, JsonSerializer.Deserialize<T>(payload, SerializerOptions));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            _logger.LogWarning(exception, "Cache read failed for {CacheKey}; serving from source.", key);
+            return (false, default);
+        }
+    }
+
     public async Task SetAsync<T>(
         string key,
         T value,
@@ -121,11 +153,15 @@ public sealed class DistributedCacheService : ICacheService
     {
         ArgumentNullException.ThrowIfNull(factory);
 
-        var cached = await GetAsync<T>(key, cancellationToken);
+        // Read through a method that reports *presence*, not a defaulted value. `GetAsync`
+        // returns default(T) for a miss, and `default(int) is not null` is true - so testing
+        // the value for null made this method return 0 for any value-type aggregate and
+        // never call the factory at all.
+        var (found, cached) = await TryReadAsync<T>(key, cancellationToken);
 
-        if (cached is not null)
+        if (found)
         {
-            return cached;
+            return cached!;
         }
 
         // Only the first caller for this key builds the value; the rest wait and then read
@@ -137,11 +173,11 @@ public sealed class DistributedCacheService : ICacheService
 
         try
         {
-            cached = await GetAsync<T>(key, cancellationToken);
+            (found, cached) = await TryReadAsync<T>(key, cancellationToken);
 
-            if (cached is not null)
+            if (found)
             {
-                return cached;
+                return cached!;
             }
 
             var created = await factory(cancellationToken);

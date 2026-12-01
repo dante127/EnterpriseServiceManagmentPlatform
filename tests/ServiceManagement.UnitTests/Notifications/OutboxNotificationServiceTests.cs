@@ -14,6 +14,10 @@ namespace ServiceManagement.UnitTests.Notifications;
 /// own. These tests pin that: <see cref="OutboxNotificationService"/> stages rows and leaves
 /// the unit of work to the caller, so one <c>SaveChangesAsync</c> covers the business change
 /// and its notifications together.
+///
+/// Everything here reads the changetracker, never a DbSet. The context is the real EF model
+/// pointed at an unreachable server on purpose: staging is a local operation, and any test
+/// that accidentally queries would fail loudly instead of needing a database.
 /// </summary>
 public class OutboxNotificationServiceTests
 {
@@ -39,7 +43,9 @@ public class OutboxNotificationServiceTests
             .Should().ContainSingle()
             .Which.State.Should().Be(Microsoft.EntityFrameworkCore.EntityState.Added);
 
-        context.Notifications.Should().BeEmpty();
+        // The change tracker, not the DbSet: enumerating Notifications would execute a query
+        // against a database this test deliberately never connects to.
+        context.Notifications.Local.Should().BeEmpty();
     }
 
     [Fact]

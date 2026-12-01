@@ -79,6 +79,14 @@ public sealed class TicketConfiguration : IEntityTypeConfiguration<Ticket>
             .HasDatabaseName("IX_Tickets_Live_AssignedTeam")
             .HasFilter("[IsDeleted] = 0");
 
+        // The three columns above are also foreign keys, and EF Core requires an index
+        // leading on the FK column - the composites cannot serve that role because their
+        // leading column is IsDeleted. Declared explicitly rather than left to convention so
+        // the intent is visible and the migration does not try to drop them.
+        builder.HasIndex(ticket => ticket.RequesterId);
+        builder.HasIndex(ticket => ticket.AssignedToId);
+        builder.HasIndex(ticket => ticket.AssignedTeamId);
+
         // Dimension filters that are cheap and low-cardinality: keep them plain.
         builder.HasIndex(ticket => ticket.PriorityId);
         builder.HasIndex(ticket => ticket.ServiceId);

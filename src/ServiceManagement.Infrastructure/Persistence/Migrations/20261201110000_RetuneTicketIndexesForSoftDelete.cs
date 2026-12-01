@@ -25,10 +25,12 @@ namespace ServiceManagement.Infrastructure.Persistence.Migrations
             "IX_Tickets_SlaStatus",
             "IX_Tickets_ReportedAt",
             "IX_Tickets_ResolutionDueAt",
-            "IX_Tickets_RequesterId",
-            "IX_Tickets_AssignedToId",
-            "IX_Tickets_AssignedTeamId"
         ];
+
+        // RequesterId, AssignedToId and AssignedTeamId are deliberately NOT in that list:
+        // they are foreign keys, and EF Core requires an index leading on each one. The
+        // composites below lead on IsDeleted, so they cannot replace them - dropping these
+        // would make the model and the schema disagree.
 
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
@@ -95,9 +97,7 @@ namespace ServiceManagement.Infrastructure.Persistence.Migrations
             migrationBuilder.CreateIndex(name: "IX_Tickets_SlaStatus", table: "Tickets", column: "SlaStatus");
             migrationBuilder.CreateIndex(name: "IX_Tickets_ReportedAt", table: "Tickets", column: "ReportedAt");
             migrationBuilder.CreateIndex(name: "IX_Tickets_ResolutionDueAt", table: "Tickets", column: "ResolutionDueAt");
-            migrationBuilder.CreateIndex(name: "IX_Tickets_RequesterId", table: "Tickets", column: "RequesterId");
-            migrationBuilder.CreateIndex(name: "IX_Tickets_AssignedToId", table: "Tickets", column: "AssignedToId");
-            migrationBuilder.CreateIndex(name: "IX_Tickets_AssignedTeamId", table: "Tickets", column: "AssignedTeamId");
+
         }
     }
 }

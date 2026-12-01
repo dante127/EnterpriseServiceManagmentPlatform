@@ -85,17 +85,51 @@ public sealed class DatabaseFixture : IAsyncLifetime
         return new ApplicationDbContext(options);
     }
 
-    /// <summary>Removes all business data so each test starts from a known state.</summary>
+    /// <summary>
+    /// Removes every seeded row so each test starts from a known state.
+    ///
+    /// This used to delete only the ticket-side tables, which left the seeded users in
+    /// place. <c>DatabaseSeeder.SeedAsync</c> treats "any user exists" as "already
+    /// bootstrapped" and returns immediately, so a test that reset after another test had
+    /// run got users but no tickets: helpers that read the first ticket threw
+    /// <c>InvalidOperationException: Sequence contains no elements</c>, and logins left
+    /// over from an earlier test carried its lockout state. Resetting identities too makes
+    /// the re-seed actually happen.
+    ///
+    /// Order matters: children before parents, because these are real foreign keys.
+    /// </summary>
     public async Task ResetAsync()
     {
         await using var context = CreateContext();
 
+        // Ticket-side data.
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TicketAssignmentHistory");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TicketComments");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Tickets");
+
+        // Work queues and audit trail.
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Notifications");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.NotificationOutbox");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditLogs");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.RefreshTokens");
+
+        // Identity: memberships and grants before the rows they point at.
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TeamMembers");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Teams");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.UserRoles");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Users");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.RolePermissions");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Roles");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Permissions");
+
+        // Catalog and organisation. Services reference categories, so they go first;
+        // SLA policies reference priorities; departments reference the organisation.
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.SlaPolicies");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Services");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.ServiceCategories");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.ServicePriorities");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Departments");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Organizations");
     }
 
     public ApplicationDbContext CreateContextWithoutTracking()

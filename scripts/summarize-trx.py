@@ -53,11 +53,20 @@ def first_application_frame(trace: str) -> str:
         if not frame.startswith("at "):
             continue
 
-        candidate = frame[3:].split(" in ")[0].strip()
-        if candidate.startswith(skip):
+        candidate = frame[3:].strip()
+        name, _, location = candidate.partition(" in ")
+
+        if name.strip().startswith(skip):
             continue
 
-        return candidate[:MAX_MESSAGE]
+        # Keep the file and line: "which call site" is the whole point. The path is long
+        # and the same every run, so only the file name survives.
+        if location:
+            file_and_line = location.strip()
+            short = file_and_line.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            return f"{name.strip()} ({short})"[:MAX_MESSAGE]
+
+        return name.strip()[:MAX_MESSAGE]
 
     return ""
 

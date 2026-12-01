@@ -258,6 +258,16 @@ public class TicketPersistenceTests
             ticket.ApplySlaPolicy(30, 240, 20);
             ticket.AssignToUser(agentId, requesterId, "Integration test assignment", reportedAt.AddMinutes(1));
 
+            // A comment is part of the round-trip this fixture claims to exercise, and the
+            // test asserts one survives. Nothing ever added it, so the assertion could not
+            // pass. The graph is added as a whole below, so the comment is inserted with the
+            // ticket rather than updated afterwards.
+            ticket.AddComment(
+                "Logged by the integration fixture.",
+                requesterId,
+                isInternal: false,
+                reportedAt.AddMinutes(2));
+
             context.Tickets.Add(ticket);
             await context.SaveChangesAsync();
 

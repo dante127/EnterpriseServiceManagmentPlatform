@@ -110,7 +110,15 @@ public class SlaMonitorWorkerTests
         var ticket = await context.Tickets.SingleAsync(candidate => candidate.Id == ticketId);
         ticket.SlaStatus.Should().Be(SlaStatus.WithinSla);
 
-        (await context.NotificationOutbox.CountAsync()).Should().Be(0);
+        // Scoped to this ticket. A global count of zero assumed the database held nothing
+        // else, but every test now starts from the seeded baseline, and the seeded tickets
+        // legitimately cross their SLA windows as the clock advances - so the monitor's
+        // notifications for them are correct behaviour, not a failure. What this test is
+        // about is the ticket it created.
+        var forThisTicket = await context.NotificationOutbox
+            .CountAsync(message => message.EntityId == ticketId.ToString());
+
+        forThisTicket.Should().Be(0);
     }
 
     [SkippableFact]

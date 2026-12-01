@@ -11,8 +11,9 @@ namespace ServiceManagement.Api.Configuration;
 ///
 /// The trusted-proxy list is deliberately explicit: forwarded headers are only honoured
 /// when they arrive from a proxy listed in <c>KnownProxies</c> or a range listed in
-/// <c>KnownNetworks</c>, so a client that spoofs <c>X-Forwarded-For</c> from the internet
-/// is ignored.
+/// <c>KnownNetworks</c> configuration (applied through <c>KnownIPNetworks</c>; the older
+/// <c>KnownNetworks</c> property is obsolete), so a client that spoofs
+/// <c>X-Forwarded-For</c> from the internet is ignored.
 /// </summary>
 public static class ForwardedHeadersConfiguration
 {
@@ -57,9 +58,12 @@ public static class ForwardedHeadersConfiguration
         {
             if (TryParseNetwork(network, out var prefix, out var prefixLength))
             {
-                // System.Net.IPNetwork: the type ForwardedHeadersOptions.KnownNetworks uses
-                // since the ASP.NET Core-specific one was folded into the BCL.
-                options.KnownNetworks.Add(new IPNetwork(prefix, prefixLength));
+                // KnownIPNetworks, not the obsolete KnownNetworks, and System.Net.IPNetwork
+                // explicitly: ASP.NET Core ships its own IPNetwork type with the same name,
+                // so the unqualified form is ambiguous once the HttpOverrides namespace is
+                // imported.
+                options.KnownIPNetworks.Add(
+                    new System.Net.IPNetwork(prefix, prefixLength));
             }
         }
 

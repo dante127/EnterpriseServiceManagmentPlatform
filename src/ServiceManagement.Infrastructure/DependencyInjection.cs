@@ -224,6 +224,20 @@ public static class DependencyInjection
                     },
                     OnChallenge = async context =>
                     {
+                        // TEMPORARY DIAGNOSTIC - remove once the suite is green.
+                        // AuthenticateFailure is the reason the challenge was raised; without
+                        // it a 401 is indistinguishable from "no header was sent".
+                        context.HttpContext.RequestServices
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger("ChallengeDiagnostic")
+                            .LogWarning(
+                                "challenge diagnostic: error={Error} description={Description} "
+                                + "hasHeader={HasHeader} path={Path}",
+                                context.AuthenticateFailure?.GetType().Name ?? "<none>",
+                                context.AuthenticateFailure?.Message ?? context.ErrorDescription,
+                                context.Request.Headers.Authorization.Count > 0,
+                                context.Request.Path.Value);
+
                         context.HandleResponse();
                         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                         context.Response.ContentType = "application/json";

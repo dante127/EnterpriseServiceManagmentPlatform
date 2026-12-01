@@ -156,7 +156,7 @@ def emit_console_tail(log_path: Path) -> None:
     ]
 
     if interesting:
-        excerpt = " / ".join(interesting[:40])[:MAX_CONSOLE_TAIL + 4000]
+        excerpt = " / ".join(interesting[:40])[:MAX_CONSOLE_TAIL + 8000]
         print(f"::error title=Exceptions in {log_path}::{escape(excerpt)}")
 
     tail = " / ".join(lines[-15:])[:MAX_CONSOLE_TAIL]

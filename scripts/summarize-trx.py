@@ -94,7 +94,25 @@ def main(argv: list[str]) -> int:
                 f"{len(found)} file(s): {', '.join(found[:20]) or '(none)'}"
             )
 
+            # A run that produced no TRX at all usually died before executing a test. Its
+            # console output is the only explanation available, and the job log is not
+            # always reachable, so echo the tail into the annotation.
+            emit_console_tail(root)
+
         return 0
+
+
+def emit_console_tail(directory: Path) -> None:
+    """Annotate the tail of any captured console log, which explains a silent failure."""
+    for log_path in sorted(directory.rglob("*.log")):
+        try:
+            lines = [line.rstrip() for line in log_path.read_text(errors="replace").splitlines() if line.strip()]
+        except OSError as error:
+            print(f"::warning title=Unreadable log::{escape(f'{log_path}: {error}')}")
+            continue
+
+        tail = " / ".join(line.strip() for line in lines[-15:])[:1800]
+        print(f"::error title=Output of {log_path}::{escape(tail)}")
 
     total = 0
 

@@ -55,15 +55,18 @@ jobs:
         run: dotnet build ServiceManagement.slnx --no-restore --configuration Release
 
       - name: Unit tests
-        run: >
-          dotnet test tests/ServiceManagement.UnitTests/ServiceManagement.UnitTests.csproj
-          --no-build
-          --configuration Release
-          --logger "trivial;verbosity=normal"
-          --collect:"XPlat Code Coverage"
-          --logger "trx;LogFileName=unit.trx"
-          --results-directory artifacts/unit-tests
-
+        # `tee` so the console output survives even when the run dies before writing a TRX.
+        # `pipefail` keeps the step's exit status as dotnet's, not tee's.
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/unit-tests
+          dotnet test tests/ServiceManagement.UnitTests/ServiceManagement.UnitTests.csproj \
+            --no-build \
+            --configuration Release \
+            --logger "trivial;verbosity=normal" \
+            --collect:"XPlat Code Coverage" \
+            --logger "trx;LogFileName=unit.trx" \
+            --results-directory artifacts/unit-tests 2>&1 | tee artifacts/unit-tests/console.log
 
       - name: Upload unit-test results
         if: always()

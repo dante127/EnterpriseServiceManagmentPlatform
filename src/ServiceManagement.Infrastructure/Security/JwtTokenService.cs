@@ -69,7 +69,17 @@ public sealed class JwtTokenService : IJwtTokenService
                 new SymmetricSecurityKey(signingKey),
                 SecurityAlgorithms.HmacSha256));
 
-        return new AccessTokenResult(new JwtSecurityTokenHandler().WriteToken(token), expiresAt);
+        // Outbound claim mapping is disabled deliberately.
+        //
+        // By default the handler rewrites well-known claim types on the way out: "sub"
+        // becomes ".../claims/nameidentifier", and custom names can be mapped too. The
+        // reader in the JwtBearer events looks claims up by the short name it issued, so
+        // once a claim was remapped that lookup returned null and every token was treated
+        // as stale - a 401 on every authenticated request. Writing the claims exactly as
+        // they are named here keeps the token and the reader in agreement.
+        var handler = new JwtSecurityTokenHandler { OutboundClaimTypeMap = new Dictionary<string, string>() };
+
+        return new AccessTokenResult(handler.WriteToken(token), expiresAt);
     }
 
     public string CreateRefreshToken()

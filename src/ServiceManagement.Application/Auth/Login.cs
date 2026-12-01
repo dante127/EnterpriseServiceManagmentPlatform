@@ -1,7 +1,6 @@
 using FluentValidation;
 using MediatR;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ServiceManagement.Application.Common.Auditing;
 using ServiceManagement.Application.Common.Exceptions;
@@ -38,7 +37,6 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
     private readonly ICurrentUserService _currentUser;
     private readonly IDateTimeProvider _clock;
     private readonly AuthOptions _authOptions;
-    private readonly ILogger<LoginCommandHandler> _logger;
 
     public LoginCommandHandler(
         IApplicationDbContext dbContext,
@@ -47,8 +45,7 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
         IAuditService auditService,
         ICurrentUserService currentUser,
         IDateTimeProvider clock,
-        IOptions<AuthOptions> authOptions,
-        ILogger<LoginCommandHandler> logger)
+        IOptions<AuthOptions> authOptions)
     {
         _dbContext = dbContext;
         _passwordHasher = passwordHasher;
@@ -57,7 +54,6 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
         _currentUser = currentUser;
         _clock = clock;
         _authOptions = authOptions.Value;
-        _logger = logger;
     }
 
     public async Task<AuthTokenDto> Handle(LoginCommand request, CancellationToken cancellationToken)
@@ -91,18 +87,6 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, AuthToke
         // the endpoint cannot be used to enumerate accounts.
         if (user is null || !_passwordHasher.Verify(user.PasswordHash, request.Password))
         {
-            // TEMPORARY DIAGNOSTIC: distinguishes "no such account" from "wrong password"
-            // without revealing the password or the hash. Remove once the database tests
-            // are green.
-            _logger.LogWarning(
-                "Login diagnostic: user={UserFound} hashLength={HashLength} verify={Verified} "
-                + "passwordLength={PasswordLength} passwordTrimmedSame={Trimmed}",
-                user is not null,
-                user?.PasswordHash.Length ?? 0,
-                user is not null && _passwordHasher.Verify(user.PasswordHash, request.Password),
-                request.Password?.Length ?? 0,
-                request.Password == request.Password?.Trim());
-
             await HandleFailedLoginAsync(user, normalizedEmail, now, cancellationToken);
 
             throw new UnauthorizedException("Invalid e-mail or password.");

@@ -232,7 +232,54 @@ public static class DatabaseSeeder
         team.AddMember(manager.Id, isManager: true);
         team.AddMember(agent.Id);
 
-        await context.SaveChangesAsync(cancellationToken);
+        await SaveAssignmentsAsync(context, cancellationToken);
+    }
+
+    /// <summary>
+    /// Commits the team assignment, naming the entities when EF refuses.
+    ///
+    /// A concurrency failure here is reported by EF as "expected to affect 1 row(s), but
+    /// actually affected 0", which says nothing about *which* row vanished. The failing
+    /// UPDATE is on Teams - the team members are inserts, and nothing else in this method
+    /// is modified - so the exception is re-thrown with that stated, plus what the database
+    /// actually holds. This is a development bootstrap path, and an opaque failure in it
+    /// costs far more in diagnosis than this check does at run time.
+    /// </summary>
+    private static async Task SaveAssignmentsAsync(
+        ApplicationDbContext context,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await context.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException exception)
+        {
+            var attempted = string.Join(
+                ", ",
+                exception.Entries.Select(entry =>
+                    $"{entry.Metadata.ClrType.Name}[{entry.State}] target={TryDescribeKey(entry)}"));
+
+            var teams = await context.Teams
+                .AsNoTracking()
+                .Select(candidate => new { candidate.Id, candidate.OrganizationId, candidate.ManagerId })
+                .ToListAsync(cancellationToken);
+
+            throw new InvalidOperationException(
+                "Seeding could not commit the team assignment. Attempted: "
+                + $"[{attempted}]. Teams currently in the database: [{string.Join(", ", teams)}]. "
+                + "A zero-row UPDATE means the row EF loaded no longer matched at write time.",
+                exception);
+        }
+    }
+
+    private static string TryDescribeKey(Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry)
+    {
+        var values = entry.Metadata.FindPrimaryKey()?.Properties
+            .Select(property => $"{property.Name}={entry.Property(property.Name).CurrentValue}")
+            .ToArray();
+
+        return values is null ? "<no key>" : string.Join(";", values);
     }
 
     private static async Task SeedSampleTicketsAsync(

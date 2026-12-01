@@ -80,15 +80,29 @@ public class TicketPersistenceTests
 
         await using var context = _fixture.CreateContext();
 
-        var first = await context.Database
-            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
-            .SingleAsync();
+        // Enumerated without SingleAsync: SqlQueryRaw is composable, so SingleAsync wraps
+        // the statement in a derived table, and SQL Server does not allow NEXT VALUE FOR
+        // there. This is the same trap the ticket-number generator fell into.
+        var first = await NextSequenceValueAsync(context);
 
-        var second = await context.Database
-            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
-            .SingleAsync();
+        var second = await NextSequenceValueAsync(context);
 
         second.Should().BeGreaterThan(first);
+    }
+
+    private static async Task<long> NextSequenceValueAsync(ApplicationDbContext context)
+    {
+        var value = 0L;
+
+        await foreach (var row in context.Database
+            .SqlQueryRaw<long>("SELECT NEXT VALUE FOR dbo.TicketNumbers AS [Value]")
+            .AsAsyncEnumerable())
+        {
+            value = row;
+            break;
+        }
+
+        return value;
     }
 
     [SkippableFact]

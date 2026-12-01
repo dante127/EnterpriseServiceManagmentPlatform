@@ -104,6 +104,47 @@ public class ModelConfigurationTests
     }
 
     [Fact]
+    public void Ticket_query_indexes_lead_on_the_soft_delete_column()
+    {
+        // Every ticket query carries a global `!IsDeleted` filter, so an index that leads
+        // on anything else forces a lookup per row just to reject deleted ones. This test
+        // pins the retune so a future index does not quietly undo it.
+        using var context = CreateContext();
+
+        var indexes = context.Model.FindEntityType(typeof(Ticket))!
+            .GetIndexes()
+            .Where(index => index.Properties.Any(property => property.Name == nameof(Ticket.IsDeleted)))
+            .ToList();
+
+        indexes.Should().NotBeEmpty("the live-partition indexes must exist");
+
+        foreach (var index in indexes)
+        {
+            index.Properties[0].Name.Should().Be(
+                nameof(Ticket.IsDeleted),
+                "a live-partition index that does not lead on IsDeleted cannot serve the global filter");
+
+            index.GetFilter().Should().NotBeNullOrWhiteSpace(
+                "the whole point is to index only the live rows");
+        }
+
+        // The indexes they replaced must be gone: an unused index is pure write cost.
+        var singleColumn = context.Model.FindEntityType(typeof(Ticket))!
+            .GetIndexes()
+            .Where(index => index.Properties.Count == 1)
+            .Select(index => index.Properties[0].Name)
+            .ToList();
+
+        // A plain collection assertion, because FluentAssertions has no NotContain for a
+        // set of expected values - the intersection has to be empty.
+        singleColumn.Should().NotIntersectWith(
+        [
+            nameof(Ticket.Status), nameof(Ticket.SlaStatus), nameof(Ticket.ReportedAt),
+            nameof(Ticket.RequesterId), nameof(Ticket.AssignedToId), nameof(Ticket.AssignedTeamId)
+        ]);
+    }
+
+    [Fact]
     public void The_ticket_number_sequence_is_declared()
     {
         using var context = CreateContext();

@@ -56,6 +56,7 @@ public static class DependencyInjection
         services.Configure<SlaOptions>(configuration.GetSection(SlaOptions.SectionName));
         services.Configure<BackgroundJobOptions>(configuration.GetSection(BackgroundJobOptions.SectionName));
         services.Configure<NotificationsOptions>(configuration.GetSection(NotificationsOptions.SectionName));
+        services.Configure<RetentionOptions>(configuration.GetSection(RetentionOptions.SectionName));
         services.Configure<SecurityStampOptions>(configuration.GetSection(SecurityStampOptions.SectionName));
     }
 

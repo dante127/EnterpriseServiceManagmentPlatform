@@ -932,10 +932,6 @@ namespace ServiceManagement.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("AssignedTeamId");
-
-                    b.HasIndex("AssignedToId");
-
                     b.HasIndex("CategoryId");
 
                     b.HasIndex("IdempotencyKey")
@@ -944,24 +940,38 @@ namespace ServiceManagement.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("PriorityId");
 
-                    b.HasIndex("ReportedAt");
-
-                    b.HasIndex("RequesterId");
-
-                    b.HasIndex("ResolutionDueAt");
-
                     b.HasIndex("ServiceId");
-
-                    b.HasIndex("SlaStatus");
-
-                    b.HasIndex("Status");
 
                     b.HasIndex("TicketNumber")
                         .IsUnique();
 
                     b.HasIndex("Title");
 
-                    b.ToTable("Tickets", (string)null);
+                    b.HasIndex("IsDeleted", "AssignedTeamId")
+                        .HasDatabaseName("IX_Tickets_Live_AssignedTeam")
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.HasIndex("IsDeleted", "AssignedToId")
+                        .HasDatabaseName("IX_Tickets_Live_AssignedTo")
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.HasIndex("IsDeleted", "ReportedAt")
+                        .HasDatabaseName("IX_Tickets_Live_ReportedAt")
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.HasIndex("IsDeleted", "RequesterId")
+                        .HasDatabaseName("IX_Tickets_Live_Requester")
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.HasIndex("IsDeleted", "SlaStatus", "ResolutionDueAt")
+                        .HasDatabaseName("IX_Tickets_Live_Sla")
+                        .HasFilter("[IsDeleted] = 0");
+
+                    b.HasIndex("IsDeleted", "Status")
+                        .HasDatabaseName("IX_Tickets_Live_Status")
+                        .HasFilter("[IsDeleted] = 0");
+
+b.ToTable("Tickets", (string)null);
                 });
 
             modelBuilder.Entity("ServiceManagement.Domain.Tickets.TicketAssignmentHistory", b =>

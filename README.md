@@ -439,7 +439,7 @@ Three `BackgroundService` workers, all disabled with `BackgroundJobs:Enabled=fal
 | Worker | Cadence | Responsibility |
 | --- | --- | --- |
 | `SlaMonitorWorker` | `SlaScanIntervalMinutes` (default 5) | Recompute SLA state for open tickets; raise near-breach/breach notifications (and optionally e-mail). |
-| `MaintenanceWorker` | `RefreshTokenCleanupIntervalMinutes` (default 60) | Purge expired/revoked refresh tokens and old read notifications. |
+| `MaintenanceWorker` | `RefreshTokenCleanupIntervalMinutes` (default 60) | Purge expired/revoked refresh tokens, old read notifications, delivered outbox rows and audit rows past retention. |
 | `OutboxNotificationDispatcher` | `OutboxPollIntervalSeconds` (default 15) | Drain the notification outbox into per-user inbox rows. |
 
 Guarantees:
@@ -753,21 +753,26 @@ Stated plainly, because a portfolio project that hides its edges is not credible
 3. **Attachments are not implemented.** The domain anticipates metadata only; there is no blob storage.
 4. **The specification pattern is hand-rolled.** `TicketQuerySpecification` implements the same idea
    (filter intent as an object) without the Ardalis dependency. Swapping in Ardalis is mechanical.
-5. **Background workers do not use a durable scheduler.** `BackgroundService` + SQL Server application
+5. **Audit retention is enabled by default and destroys history.** `Retention:AuditLogDays`
+   defaults to 365, and `0` means keep forever. The purge is floored at 30 days so a mistyped
+   environment variable cannot wipe the trail, and every purge logs a warning with its cutoff
+   and row count — but it *is* deletion, and an organisation with a longer legal retention
+   requirement must raise the value rather than assume the default suits it.
+6. **Background workers do not use a durable scheduler.** `BackgroundService` + SQL Server application
    locks is genuinely duplicate-safe, but there is no job history UI. A notification that fails
    `10` times is parked in `NotificationOutbox` with its `LastError` rather than moved to a
    dedicated dead-letter table.
-6. **Integration and API lifecycle tests need Docker.** They skip cleanly for a local run without a
+7. **Integration and API lifecycle tests need Docker.** They skip cleanly for a local run without a
    container runtime. CI removes the ambiguity by failing when they all skip, but the check itself only
    runs on a machine with Docker.
-7. **Rate limiting is in-process.** It is per-instance; a multi-replica deployment should move the
+8. **Rate limiting is in-process.** It is per-instance; a multi-replica deployment should move the
    counters to Redis or the ingress.
-8. **Notifications are poll-based and at-least-once.** Clients poll `GET /api/v1/notifications`;
+9. **Notifications are poll-based and at-least-once.** Clients poll `GET /api/v1/notifications`;
    there is no SignalR/WebSocket channel, and the outbox can deliver a duplicate if a worker dies
    between committing an inbox row and marking the outbox message processed.
-9. **No refresh-token binding to device/user agent.** Rotation and reuse detection are implemented, but
+10. **No refresh-token binding to device/user agent.** Rotation and reuse detection are implemented, but
    tokens are not bound to a specific client fingerprint.
-10. **Ticket visibility is role-shaped, not team-shaped.** Requesters are scoped to their own tickets and
+11. **Ticket visibility is role-shaped, not team-shaped.** Requesters are scoped to their own tickets and
     agents see the whole organisation; there is no per-team or per-department isolation yet. Account
     lockout is also a deliberate denial-of-service trade-off: enough failures can lock a known account.
 
@@ -778,16 +783,20 @@ Stated plainly, because a portfolio project that hides its edges is not credible
 Ordered by value rather than effort:
 
 1. **Observability depth** — OpenTelemetry traces and metrics, plus Seq or Loki as a log sink.
-2. **Outbox for notifications** — transactional outbox so notification delivery survives process death.
+2. **Delivered by the outbox already** — notifications now go through a transactional outbox;
+   what remains is a real-time channel on top of it (see item 9).
 3. **Attachment storage** — presigned uploads to blob storage with virus scanning and metadata rows.
 4. **Reporting expansion** — per-team SLA compliance trends, first-response distributions, CSV export.
 5. **Real e-mail provider** — swap `LoggingEmailSender` for an SMTP/API implementation plus templating.
 6. **Durable job orchestration** — Hangfire or Quartz with a job history table and dead-letter handling.
 7. **Distributed rate limiting** — Redis-backed counters for multi-replica deployments.
-8. **Real-time updates** — SignalR hub for ticket and notification push.
-9. **Contract testing** — publish the OpenAPI document and validate clients against it in CI.
-10. **Load profile** — k6 or NBomber scenarios for the ticket search endpoint, with index tuning from
-    real execution plans.
+8. **Distributed cache coalescing** — the stampede gate is per-process; replicas still race each
+   other on a cold key, which needs a distributed lock or ingress-level request coalescing.
+9. **Real-time updates** — SignalR hub for ticket and notification push.
+10. **Contract testing** — publish the OpenAPI document and validate clients against it in CI.
+11. **Load profile** — k6 or NBomber scenarios for the ticket search endpoint. The ticket indexes
+    were retuned on reasoning about the soft-delete filter, not on measured plans: profiling with
+    realistic data is what would confirm or refute the change.
 
 ---
 

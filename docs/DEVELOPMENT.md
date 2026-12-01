@@ -86,6 +86,8 @@ Database__ApplyMigrationsOnStartup=true Database__SeedOnStartup=true dotnet run
 | `BackgroundJobs:RefreshTokenCleanupIntervalMinutes` | Maintenance cadence | 60 |
 | `BackgroundJobs:OutboxPollIntervalSeconds` | Notification outbox drain cadence | 15 |
 | `Notifications:EmailEnabled` | Send e-mail (mock transport) | false |
+| `Retention:AuditLogDays` | Audit history retained before the maintenance worker purges it; **0 keeps forever**, floored at 30 | 365 |
+| `Retention:ProcessedOutboxDays` | Delivered outbox rows kept as proof of delivery | 7 |
 | `Cors:AllowedOrigins` | Browser origins; empty = deny all | `[]` |
 
 Every one of these is bound to a strongly typed options class; nothing reads `IConfiguration` ad hoc.

@@ -156,7 +156,29 @@ The trade-offs, stated plainly:
 - The application lock serialises cycles, so a slow cycle delays the next tick rather than
   running concurrently. That is the intended behaviour for SLA evaluation.
 
-## 11. Known residual risks (tracked in the final review)
+## 11. Data retention
+
+The maintenance worker deletes data on a schedule, which makes retention a security control as
+much as a performance one: an audit trail that grows forever is an outage waiting to happen, and
+one that is silently truncated is worse than no trail at all.
+
+| Data | Setting | Default | Guard rail |
+| --- | --- | --- | --- |
+| `AuditLogs` | `Retention:AuditLogDays` | 365 days | `0` means keep forever; values below **30 days are raised to 30**; every purge logs a warning with the cutoff and row count |
+| Delivered `NotificationOutbox` rows | `Retention:ProcessedOutboxDays` | 7 days | Undelivered rows are **never** purged — the filter requires `ProcessedAt IS NOT NULL` |
+| Read notifications | `Notifications:ReadNotificationRetentionDays` | 30 days | Unread notifications are never purged |
+| Refresh tokens | fixed | 7 days after expiry/revocation | Bounded by design, not configurable |
+
+Two deliberate decisions:
+
+- **The default deletes history.** 365 days is a judgement call, not a legal opinion. An
+  organisation with a longer obligation must raise the value; assuming the default is compliant
+  would be the mistake.
+- **Purged history is unrecoverable.** There is no archive tier and no `ON DELETE` reverse. If
+  audit retention ever needs to satisfy an evidentiary requirement, archiving must be added before
+  shortening the window.
+
+## 12. Known residual risks (tracked in the final review)
 
 - Rate limiting is per instance; multi-replica deployments should move counters to Redis or the ingress.
 - Lockout is per account and stored in the database, so it is shared across replicas — but a determined

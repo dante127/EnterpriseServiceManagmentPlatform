@@ -62,12 +62,12 @@ at-least-once, and a message that fails ten times is parked with its `LastError`
 
 | Area | Risk | Current mitigation |
 | --- | --- | --- |
-| Ticket search | Complex filter combinations could outrun the indexes under load | Every filter column is indexed; paging and counting run in SQL. Add `INCLUDE` columns or full-text search if profiling demands it |
+| Ticket search | Complex filter combinations could outrun the indexes under load | **Retuned** — indexes now lead on `IsDeleted` with a filtered live partition, matching the global soft-delete filter every query carries. Paging and counting run in SQL. This was reasoned from the query shape, **not** measured: profiling should confirm it |
 | Dashboard aggregate | Four grouped queries per request | Cached for 30 s; each query is a single group-by projection |
 | `SlaMonitorWorker` | Very large tables would make the batch cap the throughput limit | Bounded at 500 tickets per tick by design; scale out is safe because of the application lock |
 | Notification fan-out | Team-wide notifications write one row per member | Acceptable at team size; bulk insert if teams grow large |
-| `AuditLogs` growth | Append-only table grows without bound | Partitioning or a retention job would be needed at scale |
-| Cache stampede on cold start | Several endpoints miss the cache simultaneously | TTLs are short and payloads small; a request-coalescing lock would be the next step |
+| `AuditLogs` growth | Append-only table grows without bound | **Addressed** — `MaintenanceWorker` purges past `Retention:AuditLogDays` (default 365, `0` = keep forever, floored at 30 days), logging every purge at warning level with cutoff and row count. Partitioning is still the answer at real scale |
+| Cache stampede on cold start | Several endpoints miss the cache simultaneously | **Addressed in-process** — `GetOrCreateAsync` coalesces concurrent misses per key behind a semaphore, with the gate reclaimed once idle. Replicas still race each other; that needs a distributed lock |
 
 ## 5. Security concerns
 
@@ -104,6 +104,8 @@ token revocation after a stamp rotation is proven end to end (`SecurityStampRevo
 | `SlaMonitorWorker` transition and notification test | Medium | **Closed** — `SlaMonitorWorkerTests` drives real cycles (breach, at-risk, no-op, idempotent second tick) |
 | Outbox dispatch under concurrent workers | Medium | **Closed** — `OutboxDispatcherTests` races two dispatchers over one batch |
 | `AuditService` redaction unit test | Medium | **Closed** — and it found a bug (see below) |
+| Audit retention / maintenance purge behaviour | Medium | **Closed** — `MaintenanceWorkerTests` covers purge, keep-forever, the 30-day floor and undelivered-row survival |
+| Cache stampede under concurrent misses | Medium | **Closed** — `DistributedCacheServiceTests` proves one factory call for ten concurrent callers |
 | Load profile for `GET /api/v1/tickets` with realistic data volume | Low until performance matters | Open |
 
 ### The redaction bug the new tests found

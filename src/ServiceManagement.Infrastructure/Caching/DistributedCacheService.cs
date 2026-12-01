@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Logging;
@@ -15,6 +16,18 @@ namespace ServiceManagement.Infrastructure.Caching;
 public sealed class DistributedCacheService : ICacheService
 {
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web);
+
+    /// <summary>
+    /// One gate per cache key, so concurrent misses for the same key produce one factory
+    /// call instead of one per caller.
+    ///
+    /// Without this, a cold cache or a TTL expiring under load let every in-flight request
+    /// run the same expensive query at once - the classic stampede. The gates are
+    /// per-process, which is the honest boundary: replicas still stampede against each
+    /// other, and fixing that properly needs a distributed lock or request coalescing at
+    /// the ingress.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> KeyGates = new(StringComparer.Ordinal);
 
     private readonly IDistributedCache _cache;
     private readonly RedisOptions _options;
@@ -115,10 +128,41 @@ public sealed class DistributedCacheService : ICacheService
             return cached;
         }
 
-        var created = await factory(cancellationToken);
+        // Only the first caller for this key builds the value; the rest wait and then read
+        // what it wrote. A caller that finds the cache empty again (the leader failed, or
+        // the cache is disabled) simply runs the factory itself rather than failing.
+        var gate = KeyGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
 
-        await SetAsync(key, created, timeToLive, cancellationToken);
+        await gate.WaitAsync(cancellationToken);
 
-        return created;
+        try
+        {
+            cached = await GetAsync<T>(key, cancellationToken);
+
+            if (cached is not null)
+            {
+                return cached;
+            }
+
+            var created = await factory(cancellationToken);
+
+            await SetAsync(key, created, timeToLive, cancellationToken);
+
+            return created;
+        }
+        finally
+        {
+            gate.Release();
+
+            // Reclaim the gate once nobody is waiting, so a long-lived process does not
+            // accumulate one semaphore per key it has ever missed on. Removing it while
+            // another caller is between GetOrAdd and WaitAsync only means that caller
+            // waits on its own orphaned gate: no deadlock, no missed release, and the cost
+            // is a single uncoalesced factory call.
+            if (gate.CurrentCount == 1)
+            {
+                KeyGates.TryRemove(new KeyValuePair<string, SemaphoreSlim>(key, gate));
+            }
+        }
     }
 }

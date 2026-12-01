@@ -78,13 +78,9 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
         // Idempotent replay: the same key never produces a second ticket.
         if (!string.IsNullOrWhiteSpace(request.IdempotencyKey))
         {
-            var key = request.IdempotencyKey.Trim();
-
-            var existingTicketId = await _dbContext.Tickets
-                .AsNoTracking()
-                .Where(ticket => ticket.IdempotencyKey == key)
-                .Select(ticket => (Guid?)ticket.Id)
-                .FirstOrDefaultAsync(cancellationToken);
+            var existingTicketId = await FindTicketIdByIdempotencyKeyAsync(
+                request.IdempotencyKey,
+                cancellationToken);
 
             if (existingTicketId is not null)
             {
@@ -165,7 +161,40 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
         await ApplySlaPolicyAsync(ticket, service, priorityId.Value, cancellationToken);
 
         _dbContext.Tickets.Add(ticket);
-        await _dbContext.SaveChangesAsync(cancellationToken);
+
+        // Captured before the write so the catch filter holds a non-null value.
+        var idempotencyKey = string.IsNullOrWhiteSpace(request.IdempotencyKey)
+            ? null
+            : request.IdempotencyKey.Trim();
+
+        try
+        {
+            await _dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException) when (idempotencyKey is not null)
+        {
+            // The replay lookup above is a read-then-write check: two simultaneous
+            // requests with the same key both miss it and race to insert, and the
+            // filtered unique index rejects the loser. That is not an error - the other
+            // request won, so answer with the ticket it created instead of a 500.
+            var winnerTicketId = await FindTicketIdByIdempotencyKeyAsync(
+                idempotencyKey,
+                cancellationToken);
+
+            if (winnerTicketId is null)
+            {
+                throw;
+            }
+
+            // The failed insert is still tracked as Added. Detach it so a later
+            // SaveChanges in this request cannot retry the same rejected insert.
+            if (_dbContext is DbContext context)
+            {
+                context.Entry(ticket).State = EntityState.Detached;
+            }
+
+            return await LoadDetailAsync(winnerTicketId.Value, cancellationToken);
+        }
 
         if (ticket.AssignedTeamId is not null)
         {
@@ -246,6 +275,23 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
             _slaOptions.FallbackFirstResponseMinutes,
             _slaOptions.FallbackResolutionMinutes,
             _slaOptions.AtRiskThresholdPercent);
+    }
+
+    /// <summary>
+    /// Finds the ticket created for an idempotency key. Used both for the optimistic
+    /// pre-check and for recovery after losing the unique-index race.
+    /// </summary>
+    private Task<Guid?> FindTicketIdByIdempotencyKeyAsync(
+        string idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        var key = idempotencyKey.Trim();
+
+        return _dbContext.Tickets
+            .AsNoTracking()
+            .Where(ticket => ticket.IdempotencyKey == key)
+            .Select(ticket => (Guid?)ticket.Id)
+            .FirstOrDefaultAsync(cancellationToken);
     }
 
     private Task<TicketDetailDto> LoadDetailAsync(Guid ticketId, CancellationToken cancellationToken)

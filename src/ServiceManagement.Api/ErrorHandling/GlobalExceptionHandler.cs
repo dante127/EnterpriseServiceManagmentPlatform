@@ -1,5 +1,6 @@
 using FluentValidation;
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using ServiceManagement.Api.Models;
 using ServiceManagement.Application.Common.Exceptions;
@@ -95,6 +96,14 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
                 "The record was modified by another user. Reload it and try again.",
                 []),
 
+            // A unique index rejected the write: two requests raced to create the same
+            // naturally-keyed row (service code, user e-mail, ...). This is a conflict,
+            // not a server fault, so it must not surface as a 500.
+            DbUpdateException updateException when IsUniqueConstraintViolation(updateException) => (
+                StatusCodes.Status409Conflict,
+                "The record conflicts with an existing one. Reload it and try again.",
+                []),
+
             ForbiddenException forbidden => (
                 StatusCodes.Status403Forbidden,
                 forbidden.Message,
@@ -120,6 +129,13 @@ public sealed class GlobalExceptionHandler : IExceptionHandler
                 "An unexpected error occurred. Please contact support with the correlation id.",
                 [])
         };
+
+    /// <summary>
+    /// Detects SQL Server duplicate-key failures (2601 duplicate key on a unique index,
+    /// 2627 unique constraint violation) and turns them into a 409 instead of a 500.
+    /// </summary>
+    private static bool IsUniqueConstraintViolation(DbUpdateException exception)
+        => exception.InnerException is SqlException { Number: 2601 or 2627 };
 
     private static IReadOnlyList<ApiError> BuildFieldErrors(ValidationException exception)
         => exception.Errors

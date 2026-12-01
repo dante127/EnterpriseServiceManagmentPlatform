@@ -158,8 +158,17 @@ jobs:
             fi
 
             local passed skipped
-            passed="$(grep -o 'outcome="Passed"' "$trx" | wc -l)"
-            skipped="$(grep -o 'outcome="NotExecuted"' "$trx" | wc -l)"
+            # Count occurrences, tolerating "no match". grep exits 1 when it matches
+            # nothing, and with `set -o pipefail` that failure travels down the pipe and
+            # aborts the step - which is exactly what happened once every test passed and
+            # no test was skipped: the step reported bare "exit code 1" and no message.
+            # A run with zero skips is a good outcome, so it must count as zero.
+            count() {
+              { grep -o "$1" "$trx" || true; } | wc -l | tr -d ' '
+            }
+
+            passed="$(count 'outcome="Passed"')"
+            skipped="$(count 'outcome="NotExecuted"')"
             echo "$label: passed=$passed skipped=$skipped"
 
             if [ "$passed" -eq 0 ]; then

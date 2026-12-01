@@ -106,6 +106,14 @@ public sealed class CreateDepartmentCommandHandler : IRequestHandler<CreateDepar
             ?? throw new NotFoundException(nameof(Organization), request.OrganizationId);
 
         var department = organization.AddDepartment(request.Name, request.Code, request.Description);
+
+        // Added explicitly. The organization is already tracked, so a department that lives
+        // only in its backing collection is discovered by DetectChanges, and a discovered
+        // entity whose key is already set is taken to be an existing row - BaseEntity assigns
+        // Id in the constructor - so EF issued an UPDATE for a department that had never been
+        // inserted, which matched nothing and failed as a concurrency error.
+        _dbContext.Departments.Add(department);
+
         await _dbContext.SaveChangesAsync(cancellationToken);
 
         return new DepartmentDto(

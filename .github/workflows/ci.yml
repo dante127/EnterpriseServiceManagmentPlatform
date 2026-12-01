@@ -61,7 +61,15 @@ jobs:
           --configuration Release
           --logger "trivial;verbosity=normal"
           --collect:"XPlat Code Coverage"
+          --logger "trx;LogFileName=unit.trx"
           --results-directory artifacts/unit-tests
+
+      - name: Summarize test failures
+        if: failure()
+        # The job log is served from blob storage, so a failing test's message is not
+        # reliably readable; annotations are. scripts/summarize-trx.py is plain Python
+        # that is exercised outside CI, rather than an untested shell heredoc.
+        run: python3 scripts/summarize-trx.py artifacts/unit-tests
 
       - name: Upload unit-test results
         if: always()
@@ -155,6 +163,10 @@ jobs:
           check_suite "api" "artifacts/api-tests"
           check_suite "integration" "artifacts/integration-tests"
 
+      - name: Summarize test failures
+        if: failure()
+        run: python3 scripts/summarize-trx.py artifacts/api-tests artifacts/integration-tests
+
       - name: Upload database-test results
         if: always()
         uses: actions/upload-artifact@v5
@@ -244,6 +256,9 @@ jobs:
           context: .
           file: docker/Dockerfile
           push: false
+          # buildx keeps the result in the build cache only unless told to load it, so
+          # `docker image inspect` in the next step had nothing to inspect.
+          load: true
           tags: servicemanagement-api:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max

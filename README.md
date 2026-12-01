@@ -546,8 +546,19 @@ ESMP_RUN_INTEGRATION_TESTS=1 dotnet test     # also runs the SQL Server containe
 | `ServiceManagement.ApiTests` | Host boot, Swagger document, 401 on protected endpoints, JSON 404 fallback, correlation id echo, plus the full HTTP ticket lifecycle | smoke tests ✅, lifecycle opt-in |
 
 The suite is designed to be **runnable from a clean environment**: container-backed tests report as
-*skipped*, not failed, when Docker is unavailable — so CI without containers still passes, and CI with
-containers gets the stronger signal.
+*skipped*, not failed, when Docker is unavailable, so a local run without Docker stays green.
+
+**CI does not accept that trade quietly.** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) sets
+`ESMP_RUN_INTEGRATION_TESTS=1` and then *fails the job if every container test skipped* — a run that
+proves nothing cannot report green. The pipeline has five jobs:
+
+| Job | What it gates |
+| --- | --- |
+| Build and unit tests | Restore, build and the unit suite, with coverage uploaded |
+| Database-backed tests | API + integration suites against a real SQL Server via Testcontainers, with the no-silent-skip guard |
+| Migrations match the model | `dotnet ef migrations has-pending-model-changes` — fails when an entity changed without a migration |
+| Migration script | Generates the idempotent SQL and uploads it as an artifact, proving the chain composes |
+| Docker image | Builds the image and asserts the `HEALTHCHECK` still probes `/health/live` |
 
 ---
 
@@ -746,8 +757,9 @@ Stated plainly, because a portfolio project that hides its edges is not credible
    locks is genuinely duplicate-safe, but there is no job history UI. A notification that fails
    `10` times is parked in `NotificationOutbox` with its `LastError` rather than moved to a
    dedicated dead-letter table.
-6. **Integration and API lifecycle tests need Docker.** They skip cleanly when it is absent, which means
-   a container-less CI run does not exercise real SQL Server behaviour.
+6. **Integration and API lifecycle tests need Docker.** They skip cleanly for a local run without a
+   container runtime. CI removes the ambiguity by failing when they all skip, but the check itself only
+   runs on a machine with Docker.
 7. **Rate limiting is in-process.** It is per-instance; a multi-replica deployment should move the
    counters to Redis or the ingress.
 8. **Notifications are poll-based and at-least-once.** Clients poll `GET /api/v1/notifications`;

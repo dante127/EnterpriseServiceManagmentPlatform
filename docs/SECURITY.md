@@ -116,7 +116,10 @@ sequenceDiagram
 - Serilog writes structured events with the correlation id; request/response bodies are never logged.
 - `AuditService.Redact` rewrites any JSON property whose name contains `password`, `secret`, `token`,
   `hash`, `signingKey` or `connectionString` before it is persisted, so even a careless caller cannot leak
-  a credential into `AuditLogs`.
+  a credential into `AuditLogs`. It walks objects **and arrays**: the original implementation recursed
+  into objects only, so `{"users":[{"password":"…"}]}` was stored verbatim. `AuditRedactionTests`
+  covers nested arrays, arrays of arrays, top-level arrays and deep nesting — the guarantee is now
+  tested rather than asserted.
 - Background workers log outcomes (state transitions, purge counts) and errors — never payloads.
 
 ## 9. Transport, CORS and headers

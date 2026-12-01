@@ -168,6 +168,27 @@ dotnet test                                   # full suite; container tests skip
 ESMP_RUN_INTEGRATION_TESTS=1 dotnet test      # also spins up a SQL Server container
 ```
 
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+| Job | Fails when |
+| --- | --- |
+| Build and unit tests | The solution does not compile or a unit test fails |
+| Database-backed tests | The API or integration suite fails, **or when every container-backed test skipped** |
+| Migrations match the model | `dotnet ef migrations has-pending-model-changes` reports drift |
+| Migration script | The idempotent script cannot be generated |
+| Docker image | The image does not build, or its `HEALTHCHECK` no longer probes `/health/live` |
+
+The skip guard exists because a suite that reports "0 passed, 12 skipped" looks identical to
+success in a CI summary. If Docker or the SQL Server image is unavailable on the runner, the job
+fails loudly instead of quietly proving nothing.
+
+The migrations job supplies a throwaway `ConnectionStrings__Default` because the design-time host
+runs the real DI setup, which refuses to start without one. No server is contacted.
+
+### Test projects
+
 | Project | Purpose | Needs a container |
 | --- | --- | --- |
 | `ServiceManagement.UnitTests` | Domain, validation, mapping, EF model configuration | no |

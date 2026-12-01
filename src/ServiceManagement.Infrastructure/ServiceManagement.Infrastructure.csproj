@@ -18,6 +18,7 @@
     <!-- Background-job plumbing (the database lock) is internal on purpose; the
          container-backed tests exercise it directly. -->
     <InternalsVisibleTo Include="ServiceManagement.IntegrationTests" />
+    <InternalsVisibleTo Include="ServiceManagement.UnitTests" />
   </ItemGroup>
 
   <ItemGroup>

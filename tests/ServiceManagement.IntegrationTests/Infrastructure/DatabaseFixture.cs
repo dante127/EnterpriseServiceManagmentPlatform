@@ -94,6 +94,7 @@ public sealed class DatabaseFixture : IAsyncLifetime
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.TicketComments");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Tickets");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.Notifications");
+        await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.NotificationOutbox");
         await context.Database.ExecuteSqlRawAsync("DELETE FROM dbo.AuditLogs");
     }
 

@@ -1,0 +1,261 @@
+name: CI
+
+# The review's honest summary said the platform's behaviour was verified by reading it,
+# not by running it. This workflow is the fix: every push and pull request builds the
+# solution, runs the suites that need no infrastructure, and then runs the
+# container-backed suites against a real SQL Server.
+#
+# `dotnet --list-sdks` is printed on purpose: the image tag is pinned below, and a
+# surprising SDK is the first thing worth seeing when a build breaks for no visible reason.
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to the same branch makes the older run irrelevant.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-and-unit-test:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Report SDK
+        run: dotnet --list-sdks
+
+      - name: Restore
+        run: dotnet restore ServiceManagement.slnx
+
+      - name: Build
+        # Warnings are not errors in Directory.Build.props, but a warning-free build is
+        # the documented state of this repository, so surface them without failing.
+        run: dotnet build ServiceManagement.slnx --no-restore --configuration Release
+
+      - name: Unit tests
+        run: >
+          dotnet test tests/ServiceManagement.UnitTests/ServiceManagement.UnitTests.csproj
+          --no-build
+          --configuration Release
+          --logger "trivial;verbosity=normal"
+          --collect:"XPlat Code Coverage"
+          --results-directory artifacts/unit-tests
+
+      - name: Upload unit-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-coverage
+          path: artifacts/unit-tests
+          if-no-files-found: ignore
+
+  database-tests:
+    name: Database-backed tests (SQL Server)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore
+        run: dotnet restore ServiceManagement.slnx
+
+      - name: Build
+        run: dotnet build ServiceManagement.slnx --no-restore --configuration Release
+
+      - name: API tests
+        # These boot the real host through WebApplicationFactory. The smoke tests need no
+        # infrastructure; the lifecycle, scoping, lockout and stamp-revocation tests need
+        # SQL Server, which the flag below provides. Running them all here - rather than
+        # filtering in a separate job - avoids a filter that silently skips the ones that
+        # actually exercise the database.
+        env:
+          ESMP_RUN_INTEGRATION_TESTS: "1"
+        run: >
+          dotnet test tests/ServiceManagement.ApiTests/ServiceManagement.ApiTests.csproj
+          --no-build
+          --configuration Release
+          --logger "trivial;verbosity=normal"
+          --logger "trx;LogFileName=api.trx"
+          --results-directory artifacts/api-tests
+
+      - name: Integration tests
+        # Testcontainers starts mcr.microsoft.com/mssql/server:2022-latest on the runner's
+        # Docker daemon. Setting the flag is what turns "skipped" into "run": without it
+        # every container-backed test calls Skip.IfNot and the job would pass while
+        # proving nothing. The `grep` guard afterwards enforces that they actually ran.
+        env:
+          ESMP_RUN_INTEGRATION_TESTS: "1"
+        run: >
+          dotnet test tests/ServiceManagement.IntegrationTests/ServiceManagement.IntegrationTests.csproj
+          --no-build
+          --configuration Release
+          --logger "trivial;verbosity=normal"
+          --logger "trx;LogFileName=integration.trx"
+          --results-directory artifacts/integration-tests
+
+      - name: Verify the container tests did not all skip
+        # A suite that silently skips is the failure mode this whole job exists to
+        # prevent. Every container-backed test calls Skip.IfNot, so a broken Docker
+        # daemon would otherwise report a green run that proved nothing. TRX records
+        # `outcome="Passed"` or `outcome="NotExecuted"` per test, so count both - for
+        # both suites, because both contain container-gated tests.
+        run: |
+          set -euo pipefail
+
+          check_suite() {
+            local label="$1" directory="$2"
+            local trx
+            trx="$(find "$directory" -name '*.trx' -print -quit)"
+
+            if [ -z "$trx" ]; then
+              echo "::error::No TRX report for $label; the suite did not run."
+              exit 1
+            fi
+
+            local passed skipped
+            passed="$(grep -o 'outcome="Passed"' "$trx" | wc -l)"
+            skipped="$(grep -o 'outcome="NotExecuted"' "$trx" | wc -l)"
+            echo "$label: passed=$passed skipped=$skipped"
+
+            if [ "$passed" -eq 0 ]; then
+              echo "::error::Every $label test was skipped. Docker or the SQL Server image is unavailable."
+              exit 1
+            fi
+          }
+
+          check_suite "api" "artifacts/api-tests"
+          check_suite "integration" "artifacts/integration-tests"
+
+      - name: Upload database-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-test-results
+          path: |
+            artifacts/api-tests
+            artifacts/integration-tests
+          if-no-files-found: ignore
+
+  migrations:
+    name: Migrations match the model
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore tools
+        run: dotnet tool restore
+
+      # The design-time host runs the same DI setup as the API, which deliberately fails
+      # fast on a missing connection string. No server is contacted: the model is built
+      # offline, so a syntactically valid placeholder is enough.
+      - name: Provide a design-time connection string
+        run: echo "ConnectionStrings__Default=Server=localhost,1433;Database=ServiceManagementDesignTime;User Id=sa;Pwd=DesignTimeOnly1!;TrustServerCertificate=True" >> "$GITHUB_ENV"
+
+      - name: Restore packages
+        run: dotnet restore ServiceManagement.slnx
+
+      - name: Build
+        run: dotnet build ServiceManagement.slnx --no-restore --configuration Release
+
+      - name: Fail if the model and the migrations disagree
+        # The migrations in this repository are hand-written, so this check is what keeps
+        # them honest: it fails when an entity change has no migration, which is exactly
+        # the drift that would otherwise reach a deployed database.
+        run: >
+          dotnet ef migrations has-pending-model-changes
+          --project src/ServiceManagement.Infrastructure
+          --startup-project src/ServiceManagement.Api
+          --configuration Release
+          --no-build
+
+      - name: Generate the idempotent SQL script
+        # Proves the migration chain composes end to end. The script is uploaded so a
+        # reviewer can read exactly what will run against a database.
+        run: >
+          dotnet ef migrations script --idempotent
+          --project src/ServiceManagement.Infrastructure
+          --startup-project src/ServiceManagement.Api
+          --configuration Release
+          --no-build
+          --output artifacts/migrations.sql
+
+      - name: Upload migration script
+        uses: actions/upload-artifact@v4
+        with:
+          name: migrations-sql
+          path: artifacts/migrations.sql
+          if-no-files-found: error
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        # Build only: the image is never pushed from a pull request. This catches a
+        # Dockerfile that no longer restores or publishes, which is otherwise only
+        # discovered at deploy time.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          tags: servicemanagement-api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify the healthcheck probes the API
+        # The image used to ship a healthcheck that ran `dotnet --info`, which exits 0 for
+        # a hung API. Assert the intent stays fixed.
+        run: |
+          set -euo pipefail
+          config="$(docker image inspect --format '{{json .Config.Healthcheck}}' servicemanagement-api:ci)"
+          echo "$config"
+          if ! grep -q "/health/live" <<<"$config"; then
+            echo "::error::The image healthcheck does not probe /health/live."
+            exit 1
+          fi

@@ -63,13 +63,16 @@ public sealed class AuditService : IAuditService
 
         try
         {
-            if (JsonNode.Parse(json) is not JsonObject root)
+            var parsed = JsonNode.Parse(json);
+
+            if (parsed is null)
             {
                 return json;
             }
 
-            RedactNode(root);
-            return root.ToJsonString();
+            RedactNode(parsed);
+
+            return parsed.ToJsonString();
         }
         catch (JsonException)
         {
@@ -78,19 +81,45 @@ public sealed class AuditService : IAuditService
         }
     }
 
-    private static void RedactNode(JsonObject node)
+    /// <summary>
+    /// Walks the whole document - objects <b>and</b> arrays. Recursing only into objects
+    /// left every value inside an array unreachable, so a payload such as
+    /// <c>{"users":[{"password":"..."}]}</c> was persisted verbatim.
+    /// </summary>
+    private static void RedactNode(JsonNode node)
+    {
+        switch (node)
+        {
+            case JsonObject jsonObject:
+                RedactObject(jsonObject);
+                break;
+
+            case JsonArray jsonArray:
+                foreach (var element in jsonArray)
+                {
+                    if (element is not null)
+                    {
+                        RedactNode(element);
+                    }
+                }
+
+                break;
+        }
+    }
+
+    private static void RedactObject(JsonObject node)
     {
         foreach (var property in node.ToList())
         {
-            if (property.Value is JsonObject child)
-            {
-                RedactNode(child);
-                continue;
-            }
-
             if (IsSensitive(property.Key))
             {
                 node[property.Key] = "***redacted***";
+                continue;
+            }
+
+            if (property.Value is not null)
+            {
+                RedactNode(property.Value);
             }
         }
     }

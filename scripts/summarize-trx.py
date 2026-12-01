@@ -40,6 +40,28 @@ def escape(text: str) -> str:
     return text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
 
 
+def first_application_frame(trace: str) -> str:
+    """Return the first stack frame that is not from a framework, or an empty string.
+
+    A message like "response status code does not indicate success: 500" says a request
+    failed but not where. The innermost frame in this repository is the answer.
+    """
+    skip = ("System.", "Microsoft.", "Xunit", "FluentAssertions", "Grpc.", "MediatR")
+
+    for raw in trace.splitlines():
+        frame = raw.strip()
+        if not frame.startswith("at "):
+            continue
+
+        candidate = frame[3:].split(" in ")[0].strip()
+        if candidate.startswith(skip):
+            continue
+
+        return candidate[:MAX_MESSAGE]
+
+    return ""
+
+
 def annotations_from(trx_path: Path) -> list[str]:
     """Return one ``::error`` line per failing test in the report."""
     try:
@@ -57,13 +79,25 @@ def annotations_from(trx_path: Path) -> list[str]:
         name = result.get("testName", "<unknown test>")
 
         message = ""
+        trace = ""
         for node in result.iter(f"{TRX_NS}Message"):
             if node.text:
                 message = " ".join(node.text.split())
                 break
 
-        # Stack traces drown the actual assertion; the first line is the signal.
+        for node in result.iter(f"{TRX_NS}StackTrace"):
+            if node.text:
+                trace = node.text
+                break
+
+        # Stack traces drown the actual assertion; the first line is the signal, but the
+        # first frame from *our* code is what says where it came from. Framework frames
+        # (System., Microsoft., xunit, FluentAssertions) are noise we skip over.
         message = message.split(" at ")[0][:MAX_MESSAGE]
+
+        frame = first_application_frame(trace)
+        if frame:
+            message = f"{message} [at {frame}]"[:MAX_MESSAGE]
 
         lines.append(f"::error title={escape(name)}::{escape(message)}")
 

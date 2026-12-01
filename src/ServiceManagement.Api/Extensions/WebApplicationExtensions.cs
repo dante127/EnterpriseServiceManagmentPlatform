@@ -34,12 +34,18 @@ public static class WebApplicationExtensions
 
         app.UseSerilogRequestLogging();
 
-        app.UseSwagger();
-        app.UseSwaggerUI(options =>
+        // The OpenAPI document describes every route, including the administrative ones,
+        // so it is only exposed outside Production. Enable it deliberately in a production
+        // deployment with Swagger:Enabled=true if the API surface is meant to be public.
+        if (app.Configuration.GetValue("Swagger:Enabled", !app.Environment.IsProduction()))
         {
-            options.SwaggerEndpoint("/swagger/v1/swagger.json", "Service Management API v1");
-            options.DocumentTitle = "Service Management Platform API";
-        });
+            app.UseSwagger();
+            app.UseSwaggerUI(options =>
+            {
+                options.SwaggerEndpoint("/swagger/v1/swagger.json", "Service Management API v1");
+                options.DocumentTitle = "Service Management Platform API";
+            });
+        }
 
         app.UseCors(ServiceCollectionExtensions.CorsPolicyName);
         app.UseRateLimiter();
@@ -87,10 +93,20 @@ public static class WebApplicationExtensions
     }
 
     /// <summary>
-    /// Applies pending migrations and, in development, seeds reference data.
+    /// Applies pending migrations and seeds reference data, but only when the deployment
+    /// asks for it.
+    ///
+    /// Both steps are opt-in (and seeding is refused in Production) because they are not
+    /// safe to run from every replica: concurrent <c>MigrateAsync</c> calls contend on
+    /// schema locks, and a seeded demo admin must never exist in a real environment. The
+    /// local Compose stack runs migrations once through a dedicated "migrate" service.
     /// <c>EnsureCreated</c> is deliberately not used: the schema is versioned.
     /// </summary>
-    public static async Task InitialiseDatabaseAsync(this WebApplication app)
+    /// <returns>
+    /// False when requested work was skipped because SQL Server never became reachable, so
+    /// a migration-only run can exit non-zero instead of reporting success it did not have.
+    /// </returns>
+    public static async Task<bool> InitialiseDatabaseAsync(this WebApplication app)
     {
         ArgumentNullException.ThrowIfNull(app);
 
@@ -99,19 +115,45 @@ public static class WebApplicationExtensions
 
         var databaseOptions = services.GetRequiredService<IOptions<DatabaseOptions>>().Value;
 
-        if (!databaseOptions.ApplyMigrationsOnStartup)
+        var shouldMigrate = databaseOptions.ApplyMigrationsOnStartup;
+        var shouldSeed = databaseOptions.SeedOnStartup && !app.Environment.IsProduction();
+
+        if (!shouldMigrate && !shouldSeed)
         {
-            return;
+            return true;
+        }
+
+        var logger = services.GetRequiredService<ILogger<WebApplication>>();
+
+        if (databaseOptions.SeedOnStartup && app.Environment.IsProduction())
+        {
+            logger.LogWarning(
+                "Database:SeedOnStartup is set but the environment is Production; seeding is skipped so the documented development credentials can never be created.");
         }
 
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
-        var logger = services.GetRequiredService<ILogger<WebApplication>>();
+
+        // Wait for the database instead of crash-looping: on a cold stack the API often
+        // starts before SQL Server has finished booting.
+        if (databaseOptions.StartupConnectTimeoutSeconds > 0 &&
+            !await WaitForDatabaseAsync(dbContext, logger, databaseOptions.StartupConnectTimeoutSeconds))
+        {
+            logger.LogCritical(
+                "SQL Server was not reachable within {Timeout}s; starting anyway so the readiness probe reports the failure instead of the process exiting.",
+                databaseOptions.StartupConnectTimeoutSeconds);
+            return false;
+        }
 
         try
         {
-            await dbContext.Database.MigrateAsync();
+            if (shouldMigrate)
+            {
+                logger.LogInformation("Applying pending EF Core migrations.");
 
-            if (app.Environment.IsDevelopment())
+                await dbContext.Database.MigrateAsync();
+            }
+
+            if (shouldSeed)
             {
                 await DatabaseSeeder.SeedAsync(
                     dbContext,
@@ -128,6 +170,38 @@ public static class WebApplicationExtensions
                 "Database initialisation failed. Verify the connection string and that SQL Server is reachable.");
             throw;
         }
+
+        return true;
+    }
+
+    /// <summary>Polls the database until it answers or the timeout elapses.</summary>
+    private static async Task<bool> WaitForDatabaseAsync(
+        ApplicationDbContext dbContext,
+        ILogger logger,
+        int timeoutSeconds)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(timeoutSeconds);
+
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            try
+            {
+                if (await dbContext.Database.CanConnectAsync())
+                {
+                    return true;
+                }
+            }
+            catch (Exception exception)
+            {
+                logger.LogInformation(
+                    exception,
+                    "Database not reachable yet; retrying until the startup timeout elapses.");
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(2));
+        }
+
+        return false;
     }
 
     private static Task WriteHealthReportAsync(HttpContext context, Microsoft.Extensions.Diagnostics.HealthChecks.HealthReport report)

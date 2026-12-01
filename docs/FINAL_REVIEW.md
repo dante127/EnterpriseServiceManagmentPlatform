@@ -38,9 +38,14 @@ boundary of that statement: `CA1848/CA1873` (LoggerMessage source generation for
 
 ## 3. Remaining technical debt
 
+Resolved in the operational-risk pass: the notification outbox now exists. Producers write a
+`NotificationOutbox` row in the same transaction as the change that caused it, and
+`OutboxNotificationDispatcher` drains it into the per-user inbox, so a crash between the
+business commit and the notification insert no longer loses the notification. Delivery is
+at-least-once, and a message that fails ten times is parked with its `LastError`.
+
 | Item | Impact | Suggested fix |
 | --- | --- | --- |
-| No transactional outbox for notifications | A crash between `SaveChangesAsync` and notification persistence loses a notification | Introduce an outbox table written in the same transaction, drained by a worker |
 | E-mail is a logging implementation | E-mail is not really delivered | Implement `IEmailSender` over SMTP/SendGrid; call sites are already in place |
 | Attachments not implemented | Users cannot attach files | Add blob storage + `TicketAttachment` metadata table |
 | No SignalR channel | Clients poll for notifications | Add a hub that broadcasts on notification insert |
@@ -74,7 +79,7 @@ boundary of that statement: `CA1848/CA1873` (LoggerMessage source generation for
 | Dimension | Current state | Next step |
 | --- | --- | --- |
 | Stateless API | Yes — no in-process session state | Horizontal scale is safe |
-| Background job coordination | SQL Server application lock per cycle | Already replica-safe; add lease visibility if it needs monitoring |
+| Background job coordination | SQL Server application lock per cycle, owned by the cycle's transaction and run through EF's execution strategy | Already replica-safe; add lease visibility if it needs monitoring |
 | Database | Single SQL Server | Read replicas would require splitting the read path |
 | Cache | Redis, single instance | Cluster mode when the working set grows |
 | Observability | Logs + health checks | Add OpenTelemetry traces/metrics before scaling out |
@@ -91,13 +96,15 @@ token revocation after a stamp rotation is proven end to end (`SecurityStampRevo
 | Concurrency test at the application-handler level (two `Mediator.Send` calls racing) | Medium |
 | Idempotency under simultaneous (not sequential) duplicate requests — the catch-and-replay path is only exercised in a container test | Medium |
 | `SlaMonitorWorker` unit test for a state transition and notification emission | Medium |
+| Outbox dispatch under concurrent workers (two dispatchers, one batch — must not double-deliver) | Medium |
 | `AuditService` redaction unit test | Medium |
 | Load profile for `GET /api/v1/tickets` with realistic data volume | Low until performance matters |
 
 ## 8. Areas for future improvement
 
-See the README's "Future improvements" list; the top three by value are OpenTelemetry observability, a
-transactional outbox for notifications, and attachment storage with presigned uploads.
+See the README's "Future improvements" list; the top three by value are OpenTelemetry observability,
+attachment storage with presigned uploads, and a real-time notification channel (SignalR) on top of the
+outbox that now exists.
 
 ## 9. Honest summary
 

@@ -16,7 +16,11 @@ namespace ServiceManagement.UnitTests.Persistence;
 /// </summary>
 public class ModelConfigurationTests
 {
-    private static ApplicationDbContext CreateContext()
+    /// <summary>
+    /// Builds the real model against SQL Server without connecting. Shared with the
+    /// notification-outbox tests, which need the same configuration-only context.
+    /// </summary>
+    internal static ApplicationDbContext CreateContext()
     {
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseSqlServer("Server=(localdb)\\MSSQLLocalDB;Database=ServiceManagementModelOnly;Trusted_Connection=True;")
@@ -33,7 +37,7 @@ public class ModelConfigurationTests
         var model = context.Model;
 
         model.Should().NotBeNull();
-        model.GetEntityTypes().Should().HaveCountGreaterThanOrEqualTo(19);
+        model.GetEntityTypes().Should().HaveCountGreaterThanOrEqualTo(20);
     }
 
     [Fact]
@@ -52,7 +56,7 @@ public class ModelConfigurationTests
             "Organizations", "Departments", "Teams", "TeamMembers",
             "ServiceCategories", "Services", "ServicePriorities", "SlaPolicies",
             "Tickets", "TicketComments", "TicketAssignmentHistory",
-            "Notifications", "AuditLogs"
+            "Notifications", "NotificationOutbox", "AuditLogs"
         ]);
     }
 

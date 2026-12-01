@@ -244,7 +244,9 @@ public static class DependencyInjection
 
     private static void AddMessaging(this IServiceCollection services)
     {
-        services.AddScoped<INotificationService, DatabaseNotificationService>();
+        // Notifications are staged in the outbox and committed with the change that caused
+        // them; OutboxNotificationDispatcher turns them into inbox rows afterwards.
+        services.AddScoped<INotificationService, OutboxNotificationService>();
         services.AddScoped<IEmailSender, LoggingEmailSender>();
         services.AddScoped<IAuditService, AuditService>();
     }
@@ -253,5 +255,6 @@ public static class DependencyInjection
     {
         services.AddHostedService<SlaMonitorWorker>();
         services.AddHostedService<MaintenanceWorker>();
+        services.AddHostedService<OutboxNotificationDispatcher>();
     }
 }

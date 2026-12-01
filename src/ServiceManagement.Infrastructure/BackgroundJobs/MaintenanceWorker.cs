@@ -89,39 +89,37 @@ public sealed class MaintenanceWorker : BackgroundService
         var clock = services.GetRequiredService<IDateTimeProvider>();
         var notificationsOptions = services.GetRequiredService<IOptions<NotificationsOptions>>().Value;
 
-        var lockTaken = await DatabaseJobLock.TryAcquireAsync(dbContext, JobName, cancellationToken);
+        var ran = await DatabaseJobLock.RunExclusivelyAsync(
+            dbContext,
+            JobName,
+            async token =>
+            {
+                var now = clock.UtcNow;
+                var tokenCutoff = now.AddDays(-RetainedDaysAfterExpiry);
 
-        if (!lockTaken)
+                var removedTokens = await dbContext.RefreshTokens
+                    .Where(refreshToken =>
+                        refreshToken.ExpiresAt < tokenCutoff
+                        || (refreshToken.RevokedAt != null && refreshToken.RevokedAt < tokenCutoff))
+                    .ExecuteDeleteAsync(token);
+
+                var notificationCutoff = now.AddDays(
+                    -Math.Max(1, notificationsOptions.ReadNotificationRetentionDays));
+
+                var removedNotifications = await dbContext.Notifications
+                    .Where(notification => notification.IsRead && notification.CreatedAt < notificationCutoff)
+                    .ExecuteDeleteAsync(token);
+
+                _logger.LogInformation(
+                    "Maintenance removed {RemovedTokens} expired refresh token(s) and {RemovedNotifications} old notification(s).",
+                    removedTokens,
+                    removedNotifications);
+            },
+            cancellationToken);
+
+        if (!ran)
         {
             _logger.LogInformation("Another instance already holds the maintenance lock; skipping this tick.");
-            return;
-        }
-
-        try
-        {
-            var now = clock.UtcNow;
-            var tokenCutoff = now.AddDays(-RetainedDaysAfterExpiry);
-
-            var removedTokens = await dbContext.RefreshTokens
-                .Where(token =>
-                    token.ExpiresAt < tokenCutoff
-                    || (token.RevokedAt != null && token.RevokedAt < tokenCutoff))
-                .ExecuteDeleteAsync(cancellationToken);
-
-            var notificationCutoff = now.AddDays(-Math.Max(1, notificationsOptions.ReadNotificationRetentionDays));
-
-            var removedNotifications = await dbContext.Notifications
-                .Where(notification => notification.IsRead && notification.CreatedAt < notificationCutoff)
-                .ExecuteDeleteAsync(cancellationToken);
-
-            _logger.LogInformation(
-                "Maintenance removed {RemovedTokens} expired refresh token(s) and {RemovedNotifications} old notification(s).",
-                removedTokens,
-                removedNotifications);
-        }
-        finally
-        {
-            await DatabaseJobLock.ReleaseAsync(dbContext, JobName, CancellationToken.None);
         }
     }
 }

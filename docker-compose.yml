@@ -1,8 +1,13 @@
-# Local development stack: API + SQL Server + Redis.
+# Local development stack: API + SQL Server + Redis, plus a one-shot migration job.
 #
 #   cp .env.example .env      # then adjust the values if you want
 #   docker compose up -d
 #   open http://localhost:8080/swagger
+#
+# The API no longer migrates or seeds on its own: `Database__ApplyMigrationsOnStartup`
+# and `Database__SeedOnStartup` default to false, and seeding is refused outright in
+# Production. Schema changes are a separate, explicit `migrate` step, which is why the
+# service below exists and why the API waits for it.
 #
 # Deliberately, this file contains no credentials: both services read their
 # values from the git-ignored `.env` file.
@@ -49,6 +54,39 @@ services:
     networks:
       - esmp
 
+  # Applies migrations (and seeds the development data) exactly once, then exits.
+  # Every other service that needs the schema waits for this to complete, so the API
+  # never races a second replica over the same migration.
+  migrate:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: esmp-migrate
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__Default: "Server=sqlserver,1433;Database=ServiceManagement;User Id=sa;Pwd=${MSSQL_SA_PASSWORD};TrustServerCertificate=True;Encrypt=False"
+      Jwt__Issuer: ServiceManagement.Api
+      Jwt__Audience: ServiceManagement.Clients
+      Database__ApplyMigrationsOnStartup: "true"
+      Database__SeedOnStartup: "true"
+      Database__StartupConnectTimeoutSeconds: "120"
+      # The API owns the background workers; this process only touches the schema.
+      BackgroundJobs__Enabled: "false"
+      Swagger__Enabled: "false"
+    # One-shot: apply the schema, then exit (Program.cs handles this switch). The image
+    # healthcheck probes HTTP, which this process serves by no one, so it is disabled.
+    command: ["dotnet", "ServiceManagement.Api.dll", "--migrate-only"]
+    healthcheck:
+      disable: true
+    restart: "no"
+    networks:
+      - esmp
+
   api:
     build:
       context: .
@@ -59,6 +97,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     env_file:
       - .env
     environment:
@@ -69,7 +109,10 @@ services:
       Redis__Enabled: "true"
       Jwt__Issuer: ServiceManagement.Api
       Jwt__Audience: ServiceManagement.Clients
-      Database__ApplyMigrationsOnStartup: "true"
+      # Schema work belongs to the `migrate` service above.
+      Database__ApplyMigrationsOnStartup: "false"
+      Database__SeedOnStartup: "false"
+      Swagger__Enabled: "true"
       BackgroundJobs__Enabled: "true"
     ports:
       - "${API_PORT:-8080}:8080"

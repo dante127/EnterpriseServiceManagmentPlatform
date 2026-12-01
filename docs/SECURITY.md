@@ -130,13 +130,39 @@ sequenceDiagram
 - Rate limiting returns 429 and is applied only to the sensitive endpoints, so it cannot be abused to
   starve normal traffic.
 
-## 10. Known residual risks (tracked in the final review)
+## 10. Operational safety
+
+Fixes that are less about an attacker than about the platform being trustworthy under
+failure. All four are in the current build.
+
+| Concern | Behaviour |
+| --- | --- |
+| Migrating/seeding from every replica | Off by default (`Database:ApplyMigrationsOnStartup`, `Database:SeedOnStartup`). A one-shot `--migrate-only` run applies the schema and exits non-zero if SQL Server is unreachable, so an orchestrator can gate the API on it. |
+| Seed credentials in a real environment | `Database:SeedOnStartup` is **refused in `Production`** with a warning. The documented `*#Dev12345!` accounts can only exist in Development. |
+| API documentation exposure | `/swagger` is served only when `Swagger:Enabled` is true — off by default in `Production`, because the document describes the administrative surface too. |
+| Container health | The image healthcheck calls `/health/live` (via `curl`) instead of `dotnet --info`. The old check exited 0 for a hung process, so orchestrators never restarted a broken container. `/health/ready` still gates on SQL Server and Redis. |
+| Duplicate background cycles across replicas | A database application lock (`sp_getapplock`) is owned by the cycle's **transaction**, not its session. A connection reset or a transient retry cannot silently release the lock mid-cycle, and the whole cycle runs inside EF's execution strategy so a retry re-acquires it. A failed cycle rolls back. |
+| Lost notifications on crash | Notifications are written to a `NotificationOutbox` table **in the same transaction** as the change that caused them, then drained into the per-user inbox by `OutboxNotificationDispatcher`. A crash between "ticket assigned" and "notification stored" no longer drops the notification. Delivery is at-least-once; `Attempts` and `LastError` make a repeatedly failing message visible instead of retried forever. |
+
+The trade-offs, stated plainly:
+
+- Outbox delivery is **at-least-once**. A notification may be created twice if a worker
+  dies between committing the inbox rows and marking the message processed. Consumers must
+  treat notifications as informational, which the polling client already does.
+- Seeding is idempotent but only runs when `Users` is empty; it is not a repair tool.
+- The application lock serialises cycles, so a slow cycle delays the next tick rather than
+  running concurrently. That is the intended behaviour for SLA evaluation.
+
+## 11. Known residual risks (tracked in the final review)
 
 - Rate limiting is per instance; multi-replica deployments should move counters to Redis or the ingress.
 - Lockout is per account and stored in the database, so it is shared across replicas — but a determined
   attacker can still lock a known account out deliberately (a denial-of-service trade-off inherent to
   account lockout). The rate limiter bounds the damage.
-- Notifications are poll-based; there is no real-time push channel.
+- Notifications are poll-based (`BackgroundJobs:OutboxPollIntervalSeconds`, default 15 s
+  between drains); there is no real-time push channel.
+- The outbox is drained by one replica at a time, so notification latency grows with the
+  backlog rather than with the number of replicas.
 - E-mail delivery is a logging mock until a provider is wired into `IEmailSender`.
 - No device binding or IP pinning on refresh tokens (rotation + reuse detection only).
 - No CSP/HSTS headers are emitted by the API itself; that belongs to the hosting layer today.

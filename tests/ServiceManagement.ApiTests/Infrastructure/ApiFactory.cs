@@ -22,6 +22,15 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public string? DatabaseConnectionString { get; set; }
 
+    /// <summary>
+    /// Environment the host boots in. Defaults to <c>Testing</c>; the operational tests
+    /// override it to assert environment-dependent behaviour such as the Swagger gate.
+    /// </summary>
+    public string EnvironmentName { get; set; } = "Testing";
+
+    /// <summary>Extra configuration applied on top of the defaults.</summary>
+    public Dictionary<string, string?> ConfigurationOverrides { get; } = new();
+
     public string JwtSigningKey { get; set; } =
         "api-test-signing-key-that-is-long-enough-1234567890";
 
@@ -33,7 +42,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
-        builder.UseEnvironment("Testing");
+        builder.UseEnvironment(EnvironmentName);
 
         builder.ConfigureAppConfiguration((_, configuration) =>
         {
@@ -65,6 +74,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
                 ["Cors:AllowedOrigins:0"] = "http://localhost:5173"
             });
+
+            // Declared after the defaults so a test can override any of them.
+            configuration.AddInMemoryCollection(ConfigurationOverrides);
         });
     }
 

@@ -66,8 +66,6 @@ public sealed class AddTicketCommentCommandHandler : IRequestHandler<AddTicketCo
         var authorId = _currentUser.RequireUserId();
         var comment = ticket.AddComment(request.Content, authorId, request.IsInternal, _clock.UtcNow);
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
-
         // Internal notes must not leak to the requester.
         var recipients = new List<Guid>();
         if (!request.IsInternal)
@@ -95,6 +93,9 @@ public sealed class AddTicketCommentCommandHandler : IRequestHandler<AddTicketCo
                 ticket.Id.ToString(),
                 _currentUser.CorrelationId)),
             cancellationToken);
+
+        // Comment and queued notifications commit together.
+        await _dbContext.SaveChangesAsync(cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(

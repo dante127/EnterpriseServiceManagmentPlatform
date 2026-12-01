@@ -53,6 +53,8 @@ public interface IApplicationDbContext
 
     DbSet<Notification> Notifications { get; }
 
+    DbSet<NotificationOutboxMessage> NotificationOutbox { get; }
+
     DbSet<AuditLog> AuditLogs { get; }
 
     /// <summary>Database facade, used for raw commands such as the ticket number sequence.</summary>

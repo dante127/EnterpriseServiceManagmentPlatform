@@ -26,10 +26,15 @@ dotnet tool restore    # installs the local dotnet-ef tool from .config/dotnet-t
 ```bash
 cp .env.example .env
 docker compose up -d
-docker compose logs -f api          # migrations + seeding happen on startup
+docker compose logs -f migrate       # schema + seed data, then the container exits
+docker compose logs -f api
 ```
 
 Swagger: <http://localhost:8080/swagger>
+
+Compose runs the schema through a one-shot `migrate` service (`--migrate-only`), and the API
+waits for it to exit successfully. The API itself no longer migrates or seeds on startup —
+see [§4](#4-migrations).
 
 ### Option B — Local SDK
 
@@ -44,7 +49,12 @@ dotnet ef database update --project ../ServiceManagement.Infrastructure
 dotnet run
 ```
 
-Migrations are also applied automatically at startup when `Database:ApplyMigrationsOnStartup` is `true`.
+The API does not migrate on startup by default. Either run `dotnet ef database update`
+explicitly (above), or opt in for a local run:
+
+```bash
+Database__ApplyMigrationsOnStartup=true Database__SeedOnStartup=true dotnet run
+```
 
 ## 3. Configuration map
 
@@ -66,11 +76,15 @@ Migrations are also applied automatically at startup when `Database:ApplyMigrati
 | `Redis:Configuration` / `Redis:Enabled` | Distributed cache | `localhost:6379` / true |
 | `Database:CommandTimeoutSeconds` | EF command timeout | 30 |
 | `Database:MaxRetryCount` | Transient-fault retries | 3 |
-| `Database:ApplyMigrationsOnStartup` | Migrate on boot | true |
+| `Database:ApplyMigrationsOnStartup` | Migrate on boot | false (true in Development) |
+| `Database:SeedOnStartup` | Seed reference data on boot | false (true in Development; **refused in Production**) |
+| `Database:StartupConnectTimeoutSeconds` | Wait for SQL Server before acting; 0 skips the wait | 0 (60 in Development) |
+| `Swagger:Enabled` | Serve `/swagger` | false in Production, true otherwise |
 | `Sla:Fallback*` | Targets used when no policy matches | 120 / 1440 minutes, 20% |
 | `BackgroundJobs:Enabled` | Start the workers | true |
 | `BackgroundJobs:SlaScanIntervalMinutes` | SLA monitor cadence | 5 |
 | `BackgroundJobs:RefreshTokenCleanupIntervalMinutes` | Maintenance cadence | 60 |
+| `BackgroundJobs:OutboxPollIntervalSeconds` | Notification outbox drain cadence | 15 |
 | `Notifications:EmailEnabled` | Send e-mail (mock transport) | false |
 | `Cors:AllowedOrigins` | Browser origins; empty = deny all | `[]` |
 
@@ -97,11 +111,36 @@ dotnet ef migrations script --idempotent \
 
 # undo the last (unapplied) migration
 dotnet ef migrations remove --project src/ServiceManagement.Infrastructure --startup-project src/ServiceManagement.Api --force
+
+# one-shot migrate (what the Compose `migrate` service runs)
+dotnet run --project src/ServiceManagement.Api -- --migrate-only
 ```
+
+**Migrations are not applied by the API on startup.** `Database:ApplyMigrationsOnStartup`
+defaults to `false`, and `database update` / `--migrate-only` are the supported paths. The
+reason is replicas: `MigrateAsync` from several instances at once contends on schema locks
+and can leave a half-migrated database, and the instance that loses the race may serve
+traffic against an old schema.
+
+`--migrate-only` applies the configured startup work and then exits, with status `1` when
+SQL Server could not be reached. That makes it safe as an ordering gate:
+
+```yaml
+api:
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+```
+
+`Database:SeedOnStartup` is refused in `Production` (a warning is logged) so the
+development credentials documented in [§5](#5-seed-data) can never be created in a real
+environment. Seeding is still idempotent and only runs when `Users` is empty.
 
 ## 5. Seed data
 
-The seeder runs automatically in `Development` when `Users` is empty, and is a no-op otherwise.
+The seeder runs in `Development` when `Users` is empty, and is a no-op otherwise. It only
+runs when `Database:SeedOnStartup` is `true` (or when the Compose `migrate` service runs),
+and it never runs in `Production`.
 
 | Account | Password | Role |
 | --- | --- | --- |
@@ -167,8 +206,11 @@ Build settings shared by every project live in `Directory.Build.props`; naming a
 | 401 on a valid token | Signing key, issuer or audience mismatch; clock skew beyond 30 s |
 | 409 on a benign update | Another writer really did change the ticket — compare `rowVersion` |
 | `Pwd` masked in a log copy | Copy secrets via user secrets, never paste them into chat or tickets |
-| Background job not firing | `BackgroundJobs:Enabled`, and remember each cycle needs the DB application lock |
-| Swagger missing | Confirm `UseSwagger`/`UseSwaggerUI` are not disabled for the environment; they are always on here |
+| Background job not firing | `BackgroundJobs:Enabled`, and remember each cycle needs the DB application lock (`sp_getapplock`, owned by the cycle's transaction) |
+| Background job runs on only one replica at a time | Expected: that is the application lock. The other replicas log "skipping this tick" |
+| Swagger 404 | Set `Swagger:Enabled=true`; it is off by default in Production |
+| Wrong credentials after seeding | `Database:SeedOnStartup` is false in Production **by design**; seed in Development or via a deliberate one-off |
+| Notifications never arrive | Check `NotificationOutbox` for unprocessed rows with `Attempts` > 0 and `LastError` |
 
 Logs are written to the console and to `logs/api-YYYYMMDD.log`; every line carries the `CorrelationId`
 enricher, so `grep <correlationId> logs/*.log` reconstructs a full request trace together with its audit

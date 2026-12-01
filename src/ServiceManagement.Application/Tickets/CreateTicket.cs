@@ -174,6 +174,27 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
 
         _dbContext.Tickets.Add(ticket);
 
+        // Queue the team notifications in the same unit of work as the ticket itself.
+        if (ticket.AssignedTeamId is not null)
+        {
+            var memberIds = await _dbContext.TeamMembers
+                .AsNoTracking()
+                .Where(member => member.TeamId == ticket.AssignedTeamId)
+                .Select(member => member.UserId)
+                .ToListAsync(cancellationToken);
+
+            await _notificationService.NotifyManyAsync(
+                memberIds.Select(memberId => new NotificationMessage(
+                    memberId,
+                    NotificationType.TicketAssigned,
+                    "New ticket for your team",
+                    $"Ticket {ticket.TicketNumber} '{ticket.Title}' was assigned to your team.",
+                    nameof(Ticket),
+                    ticket.Id.ToString(),
+                    _currentUser.CorrelationId)),
+                cancellationToken);
+        }
+
         // Captured before the write so the catch filter holds a non-null value.
         var idempotencyKey = string.IsNullOrWhiteSpace(request.IdempotencyKey)
             ? null
@@ -198,34 +219,24 @@ public sealed class CreateTicketCommandHandler : IRequestHandler<CreateTicketCom
                 throw;
             }
 
-            // The failed insert is still tracked as Added. Detach it so a later
-            // SaveChanges in this request cannot retry the same rejected insert.
+            // The failed insert is still tracked as Added, together with the outbox rows
+            // queued for it. Detach both so a later SaveChanges in this request cannot
+            // retry the rejected insert or deliver notifications for a ticket that was
+            // not created by this request.
             if (_dbContext is DbContext context)
             {
                 context.Entry(ticket).State = EntityState.Detached;
+
+                foreach (var outboxEntry in context.ChangeTracker
+                    .Entries<NotificationOutboxMessage>()
+                    .Where(entry => entry.State == EntityState.Added)
+                    .ToList())
+                {
+                    outboxEntry.State = EntityState.Detached;
+                }
             }
 
             return await LoadDetailAsync(winnerTicketId.Value, cancellationToken);
-        }
-
-        if (ticket.AssignedTeamId is not null)
-        {
-            var memberIds = await _dbContext.TeamMembers
-                .AsNoTracking()
-                .Where(member => member.TeamId == ticket.AssignedTeamId)
-                .Select(member => member.UserId)
-                .ToListAsync(cancellationToken);
-
-            await _notificationService.NotifyManyAsync(
-                memberIds.Select(memberId => new NotificationMessage(
-                    memberId,
-                    NotificationType.TicketAssigned,
-                    "New ticket for your team",
-                    $"Ticket {ticket.TicketNumber} '{ticket.Title}' was assigned to your team.",
-                    nameof(Ticket),
-                    ticket.Id.ToString(),
-                    _currentUser.CorrelationId)),
-                cancellationToken);
         }
 
         await _auditService.RecordAsync(

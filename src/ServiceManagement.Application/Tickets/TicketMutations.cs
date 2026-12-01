@@ -225,8 +225,6 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
             ticket.AssignToTeam(request.TeamId.Value, changedBy, request.Reason, now);
         }
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
-
         var notificationType = wasAssigned
             ? NotificationType.TicketReassigned
             : NotificationType.TicketAssigned;
@@ -265,6 +263,10 @@ public sealed class AssignTicketCommandHandler : IRequestHandler<AssignTicketCom
                 ticket.Id.ToString(),
                 _currentUser.CorrelationId)),
             cancellationToken);
+
+        // One commit covers the assignment and the queued notifications, so the
+        // notification cannot be lost if the process dies here.
+        await _dbContext.SaveChangesAsync(cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(
@@ -334,8 +336,6 @@ public sealed class ChangeTicketStatusCommandHandler : IRequestHandler<ChangeTic
 
         ticket.ChangeStatus(request.Status, changedBy, _clock.UtcNow);
 
-        await _dbContext.SaveChangesAsync(cancellationToken);
-
         var recipients = new[] { ticket.RequesterId, ticket.AssignedToId ?? Guid.Empty }
             .Where(userId => userId != Guid.Empty && userId != changedBy)
             .Distinct()
@@ -351,6 +351,9 @@ public sealed class ChangeTicketStatusCommandHandler : IRequestHandler<ChangeTic
                 ticket.Id.ToString(),
                 _currentUser.CorrelationId)),
             cancellationToken);
+
+        // The status change and the queued notifications commit together.
+        await _dbContext.SaveChangesAsync(cancellationToken);
 
         await _auditService.RecordAsync(
             new AuditEntry(
